@@ -1,0 +1,484 @@
+"""One local game; socket lifetime owns the capability used by its HTTP commands."""
+from bisect import bisect_right
+from collections import deque
+from dataclasses import dataclass
+import logging
+from secrets import token_urlsafe
+import sqlite3
+from time import perf_counter
+from typing import Literal
+from uuid import uuid4
+
+from fastapi import HTTPException
+from pydantic import BaseModel, Field
+
+from .audio import GAME_PREVIEW_LEAD, Metronome
+from .handy import HandyPlayback, StrokeRange
+from .handy_cloud import HORIZON, MAX_BROWSER_DELAY_MS, POINT_INTERVAL, HandyCloudError
+from .presets import SettingsInput
+from .session import Session
+
+
+GAME_UI_PROTOCOL = 5  # The controller no longer pauses when the tab is hidden.
+log = logging.getLogger('uvicorn.error')
+
+
+class Command(BaseModel):
+    ticket: str = Field(max_length=100)
+    command_id: str = Field(min_length=1,max_length=128)
+    action: Literal["play","claim","pause","resume","E","R","O","continue","end","volume","shown",
+                    "wait_for_e","enable_edge_timer","confirm_edge","confirm_full",
+                    "confirm_ruin_active","confirm_lube","handy_stop"]
+    preset: str | None = None
+    game: str | None = None
+    ui_protocol: int | None = None
+    level: int | None = Field(default=None,ge=0,le=100)
+    painted_at: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    handy: bool = False
+    handy_stroke: StrokeRange | None = None
+    handy_connection: str | None = Field(default=None, max_length=64)
+
+
+@dataclass
+class HandyReconnect:
+    connection_id: str | None = None
+
+
+class LiveGame:
+    # Called only on the ASGI event loop. No await between authorization and mutation.
+    def __init__(self, store, *, handy_output=None, handy_cloud=None):
+        self.store = store
+        self.tickets = set()
+        self.game = self.owner = self.preset = self.name = self.start_command = None
+        # The browser receives frames every 80 ms. Announce a new pattern before its first tick.
+        self.meter = Metronome(preview_lead=GAME_PREVIEW_LEAD)
+        self.started = 0
+        self.state = None
+        self.outcome_effects = deque(maxlen=4)
+        self.last_ok = 0
+        self.retry_at = None
+        self.storage_message = None
+        self.access_revoked = False
+        self.media = None
+        settings = store.settings()
+        self.set_audio_levels(settings)
+        self.handy_cloud = handy_cloud
+        self.handy = handy_cloud if handy_cloud is not None else HandyPlayback(settings.handy_stroke, handy_output)
+        self.handy_selected = False
+        self.handy_session = False
+        self.handy_reconnect = None
+        self.handy_reconnect_version = 0
+        self.handy_stop_commands = set()
+        self.handy_wait_from = self.handy_start_at = None
+        if handy_cloud is not None:
+            handy_cloud.set_stroke(settings.handy_stroke)
+        self.set_repost_target(settings.telegram_repost)
+
+    def set_repost_target(self, target):
+        self.repost_target = target
+        self.repost_selection = token_urlsafe(16) if target else None
+
+    def set_audio_levels(self, settings):
+        self.meter.volume = settings.metronome_volume / 100
+        self.media_volume = settings.media_volume
+
+    def connect(self):
+        ticket = token_urlsafe(32)
+        self.tickets.add(ticket)
+        return ticket
+
+    def active(self):
+        return self.state is not None and self.state["phase"] != "finished"
+
+    def repost_locked(self):
+        return not self.active() or not self.state["actions"] or self.game.in_finale()
+
+    def disconnect(self, ticket):
+        self.tickets.discard(ticket)
+        if self.owner == ticket:
+            self.owner = None
+            self.handy_reconnect = None
+            if self.handy_cloud is not None:
+                self.handy.arm(False)
+            else:
+                self.handy.stop()
+            if self.active():
+                try:
+                    if self.retry_at is None:
+                        self.apply(str(uuid4()), "system_pause")
+                except sqlite3.OperationalError:
+                    self.storage_failure()
+
+    def revoke(self):
+        self.tickets.clear()
+        self.owner = None
+        self.handy_reconnect = None
+        self.handy.arm(False)
+        if self.active():
+            self.access_revoked = True
+            self.tick()
+
+    def handy_signal(self, ticket, signal):
+        if self.handy_cloud is None or self.owner != ticket or not self.handy.armed:
+            return
+        kind, _, delay = (signal or '').partition(':')
+        if kind == 'handy_heartbeat':
+            if len(delay) <= 4 and delay.isascii() and delay.isdecimal() and int(delay) <= MAX_BROWSER_DELAY_MS:
+                self.handy.heartbeat(int(delay))
+        elif signal in {'handy_audio_unavailable', 'handy_clock_unavailable', 'handy_hidden'}:
+            log.info('Handy suspended: signal=%s', signal)
+            self.handy.arm(False)
+            if self.active() and self.retry_at is None:
+                try:
+                    self.apply(str(uuid4()), 'system_pause')
+                except sqlite3.OperationalError:
+                    self.storage_failure()
+
+    def game_time(self, now):
+        return (self.handy_wait_from if self.handy_wait_from is not None else now) - self.started
+
+    def release_handy_wait(self, at):
+        self.started += at - self.handy_wait_from
+        self.handy_wait_from = self.handy_start_at = None
+
+    def handy_connected(self):
+        cloud = self.handy_cloud
+        # A normal Stop/Flush can run between phases of the same armed connection.
+        return cloud is not None and (cloud.armed or cloud.available)
+
+    def can_reconnect_handy(self, ticket):
+        return (self.handy_cloud is not None and self.handy_session and ticket in self.tickets
+                and ticket == self.owner and self.active() and self.state['phase'] == 'paused'
+                and self.retry_at is None and not self.access_revoked)
+
+    def begin_handy_reconnect(self, ticket, game, version):
+        if ticket not in self.tickets or ticket != self.owner:
+            raise HTTPException(403, 'Переподключите Handy из управляющей вкладки игры')
+        if not self.can_reconnect_handy(ticket) or self.game.id != game:
+            raise HTTPException(409, 'Переподключение доступно на паузе сессии с Handy')
+        if version != self.handy_reconnect_version:
+            raise HTTPException(409, 'Состояние Handy изменилось. Повторите переподключение')
+        self.handy_reconnect_version += 1
+        self.handy.arm(False)
+        self.handy_selected = False
+        self.handy_reconnect = HandyReconnect()
+        return self.handy_reconnect
+
+    def confirm_handy_reconnect(self, attempt, ticket):
+        if self.handy_reconnect is not attempt or not self.can_reconnect_handy(ticket):
+            raise HTTPException(409, 'Переподключение в этой сессии отменено')
+        if not self.handy.available:
+            raise HTTPException(409, 'Handy не подключён')
+        if self.state['tempo_cap'] > self.handy_cloud.maximum_bpm:
+            raise HTTPException(409, 'Подключённый Handy не поддерживает темп этой сессии')
+        self.handy_cloud.validate_stroke(self.handy_cloud.stroke)
+        attempt.connection_id = self.handy_cloud.connection_id
+
+    def handy_status(self):
+        if self.handy_cloud is None:
+            return None
+        if self.handy_reconnect and self.handy_reconnect.connection_id and self.handy_cloud.available:
+            return 'Handy подключён. Нажмите «Продолжить».'
+        if self.handy_cloud.recovering:
+            return 'Восстанавливаем связь с Handy…'
+        if self.handy_cloud.armed and self.state:
+            if self.state['phase'] == 'paused':
+                return 'Пауза сессии'
+            if self.state['phase'] in Session.EDGE_PHASES:
+                return 'Handy включён'
+        return self.handy_cloud.message
+
+    def sync_handy_start(self, state, now):
+        cloud = self.handy_cloud
+        moving = state['bpm'] and state['phase'] not in {'paused', 'question', 'rest', 'finished', 'final'}
+        use_common_start = self.handy_wait_from is not None or not cloud.recovering
+        if not (cloud.armed and self.owner is not None and moving and use_common_start):
+            if self.handy_wait_from is not None:
+                if self.handy_start_at is not None and moving:
+                    self.meter.reset()
+                self.release_handy_wait(now)
+            return False
+        if self.handy_wait_from is None:
+            remaining = self.game.edge_phase_remaining()
+            if remaining is not None and remaining <= POINT_INTERVAL and cloud.needs_start_before(None):
+                # After a pause at the public phase boundary, resume the game first and let
+                # the next phase schedule the drive. The hidden outcome must not decide the wait.
+                self.meter.sync_game(self.game, state, now)
+                cloud.stop()
+                return True
+            if not cloud.needs_start_before(self.meter.game_stop_at(self.game, state, now)):
+                return False
+            self.handy_wait_from = now
+        start_at = cloud.prepared_start
+        if start_at is None:
+            cloud.sync({'moving': True, 'clock': now, 'prepare': True})
+            return True
+        if start_at != self.handy_start_at:
+            self.meter.sync_game(self.game, state, start_at, scheduled_start=True,
+                                 replace_start=self.handy_start_at is not None)
+            self.handy_start_at = start_at
+        cloud.sync(self.handy_frame(state, now, preparing=True, lookahead=HORIZON) | {'start_at': start_at})
+        if cloud.playing and now >= start_at:
+            self.release_handy_wait(start_at)
+        return True
+
+    def handy_frame(self, state, now, **options):
+        frame = self.meter.motion_frame(now, **options)
+        if state["phase"] in Session.FULL_MOTION_PHASES:
+            frame["full"] = True
+        return frame
+
+    def full_bpm(self, cap):
+        return self.handy_cloud.full_bpm(cap) if self.handy_cloud.armed else cap
+
+    def sync(self, state, now):
+        failed = self.handy_cloud is not None and self.handy_selected and self.handy_cloud.faulted
+        if failed:
+            self.handy_selected = False
+        if ((failed or self.handy_wait_from is not None and not self.handy.armed)
+                and state['phase'] not in {'paused', 'finished', 'question'}):
+            state = self.game.handle(str(uuid4()), 'system_pause', at=self.game_time(now))
+        self.last_ok = now
+        previous = self.state or {}
+        if state['phase'] == 'paused' and previous.get('phase') != 'paused':
+            self.handy_reconnect_version += 1
+        if previous.get('id') != state['id']:
+            self.outcome_effects.clear()
+        cue = state.get('outcome_cue')
+        if cue and (previous.get('id') != state['id'] or previous.get('outcome_cue') != cue):
+            kind, count = cue
+            self.outcome_effects.append(dict(id=f"{state['id']}:{kind}:{count}", kind=kind, at=now))
+        self.state = state
+        if self.handy_cloud is not None and self.sync_handy_start(state, now):
+            return state
+        self.meter.sync_game(self.game, state, now)
+        if self.handy.armed and self.owner is not None and self.active():
+            if self.handy_cloud is not None and state['phase'] == 'paused':
+                self.handy_cloud.pause()
+            else:
+                self.handy.sync(self.handy_frame(state, now, lookahead=HORIZON if self.handy_cloud else 0.))
+        elif not self.active():
+            self.handy_reconnect = None
+            self.handy.arm(False)
+        return state
+
+    def storage_failure(self):
+        if self.active():
+            self.handy_reconnect_version += 1
+            self.handy_reconnect = None
+            now = perf_counter()
+            if self.handy_wait_from is not None:
+                self.release_handy_wait(now)
+                self.last_ok = now
+            self.retry_at = now + 1
+            self.storage_message = "Хранилище временно недоступно. Игра приостановлена."
+            self.meter.update(None,0,"paused",now)
+            if self.handy_cloud and self.handy_cloud.recovering:
+                self.handy_cloud.arm(False)
+            else:
+                self.handy.stop()
+
+    def tick(self):
+        if not self.active():
+            self.access_revoked = False
+            return
+        now = perf_counter()
+        try:
+            if self.handy_cloud is not None:
+                self.handy_cloud.expire_recovery()
+            if self.retry_at is not None:
+                if now < self.retry_at:
+                    return
+                # Keep wall time spent waiting for SQLite out of the game.
+                state = self.game.handle(str(uuid4()),"system_pause",at=self.last_ok-self.started)
+                self.started += now-self.last_ok
+                self.retry_at = None
+                self.storage_message = "Хранилище снова доступно. Можно продолжить игру."
+                self.sync(state,now)
+            elif self.access_revoked:
+                self.apply(str(uuid4()), "revoke_access")
+                self.access_revoked = False
+            elif self.state["phase"] not in {"question","paused"}:
+                self.sync(self.game.advance(self.game_time(now)),now)
+        except sqlite3.OperationalError:
+            self.storage_failure()
+
+    def apply(self, key, action, *, rearm_handy=False):
+        now = perf_counter()
+        state = self.game.handle(key,action,at=self.game_time(now))
+        if rearm_handy and state['phase'] not in {'paused', 'finished'}:
+            self.handy.arm(True, auto_reconnect=True)
+            self.handy_selected = True
+            self.handy_reconnect = None
+            state = self.game.public_state()
+        return self.sync(state,now)
+
+    def finish(self, game):
+        if not self.active() or self.game.id != game:
+            raise HTTPException(409, "Сессия уже завершилась или сменилась")
+        if self.retry_at is not None:
+            raise HTTPException(503, self.storage_message)
+        return self.apply(str(uuid4()), "stop_session")
+
+    def validate_handy_selection(self, cmd):
+        cloud = self.handy_cloud
+        if cmd.handy_stroke != cloud.stroke:
+            raise HTTPException(409, 'Границы Handy изменились. Обновите страницу перед стартом')
+        if cmd.handy_connection != cloud.connection_id:
+            raise HTTPException(409, 'Подключение Handy изменилось. Обновите страницу перед стартом')
+        try:
+            cloud.validate_stroke(cloud.stroke)
+        except HandyCloudError as exc:
+            raise HTTPException(422, str(exc)) from None
+
+    def command(self, cmd):
+        if cmd.ticket not in self.tickets:
+            raise HTTPException(403,"Соединение устарело")
+        if self.access_revoked:
+            raise HTTPException(409, "Предыдущая сессия завершается")
+        if self.retry_at is not None and cmd.action != "handy_stop":
+            raise HTTPException(503,self.storage_message)
+        if cmd.action == "play":
+            if self.start_command == (cmd.ticket,cmd.command_id):
+                return self.state
+            if self.active():
+                raise HTTPException(409,"Уже идёт сессия")
+            if cmd.handy and not self.handy.available:
+                raise HTTPException(409, "Handy не подключён")
+            try:
+                preset, revision, cap = self.store.play_config(cmd.preset)
+            except KeyError:
+                raise HTTPException(404,"Генератор не найден")
+            if cmd.handy and self.handy_cloud is not None:
+                self.validate_handy_selection(cmd)
+                cap = min(cap, self.handy_cloud.maximum_bpm)
+            self.meter.reset()
+            self.game = Session.start(preset,store=self.store,max_bpm=cap,preset_id=cmd.preset,revision=revision,
+                                      full_bpm=self.full_bpm if cmd.handy and self.handy_cloud else None)
+            self.started = perf_counter()
+            self.storage_message = None
+            self.preset, self.name, self.owner = cmd.preset, preset.name, cmd.ticket
+            self.media = preset.media
+            self.start_command = (cmd.ticket,cmd.command_id)
+            self.handy_session = cmd.handy
+            self.handy_stop_commands.clear()
+            self.handy_selected = cmd.handy
+            if self.handy_cloud is not None:
+                self.handy_cloud.arm(cmd.handy, auto_reconnect=True)
+            else:
+                self.handy.arm(cmd.handy)
+            return self.sync(self.game.public_state(),self.started)
+        if not self.game or self.game.id != cmd.game:
+            raise HTTPException(409,"Сессия сменилась")
+        if cmd.action == "claim":
+            if not self.active() or self.owner not in (None,cmd.ticket):
+                raise HTTPException(403,"Управление в другой вкладке")
+            self.owner = cmd.ticket
+            return self.state
+        if cmd.ticket != self.owner:
+            raise HTTPException(403,"Доступен только просмотр")
+        if cmd.action == "handy_stop":
+            if cmd.command_id in self.handy_stop_commands:
+                return self.state
+            self.handy_stop_commands.add(cmd.command_id)
+            self.handy_reconnect_version += 1
+            self.handy_reconnect = None
+            self.handy_selected = False
+            self.handy.arm(False)
+            if self.handy_wait_from is None:
+                return self.state
+            now = perf_counter()
+            if self.handy_start_at is not None:
+                self.meter.reset()
+            self.release_handy_wait(now)
+            return self.sync(self.state, now)
+        if cmd.action == "shown":
+            if not self.active():
+                raise HTTPException(409,"Сессия завершена")
+            now = perf_counter()
+            return self.sync(self.game.media_shown(cmd.command_id, at=self.game_time(now)),now)
+        if cmd.action == "volume":
+            if cmd.level is None:
+                raise HTTPException(422,"Укажите громкость")
+            self.set_audio_levels(self.store.settings(SettingsInput(metronome_volume=cmd.level)))
+            return self.state
+        if self.handy_wait_from is not None and cmd.action in {
+                'E', 'R', 'O', 'confirm_edge', 'confirm_full', 'confirm_ruin_active', 'confirm_lube'}:
+            raise HTTPException(409, 'Дождитесь общего старта Handy и метронома')
+        was_paused = self.state['phase'] == 'paused'
+        rearm_handy = False
+        if cmd.action == 'resume' and self.handy_cloud is not None:
+            attempt = self.handy_reconnect
+            if was_paused and (attempt or cmd.handy):
+                if not (attempt and attempt.connection_id and cmd.handy and self.handy.available
+                        and cmd.handy_connection == attempt.connection_id):
+                    raise HTTPException(409, 'Проверьте подключение Handy перед продолжением')
+                rearm_handy = True
+            if self.handy_cloud.armed or rearm_handy:
+                self.validate_handy_selection(cmd)
+        result = self.apply(cmd.command_id,cmd.action,rearm_handy=rearm_handy)
+        if cmd.action == 'resume' and was_paused and result['phase'] != 'paused' and not self.handy.armed:
+            self.handy_selected = False
+        self.storage_message = None
+        return result
+
+    def view(self,ticket):
+        state = self.state
+        now = perf_counter()
+        handy_waiting = self.handy_wait_from is not None
+        # Ordinary and preparatory Edges share the same preview until their outcome is known.
+        beat = self.meter.frame(now, hide_cutoff=bool(state and state["phase"] in Session.EDGE_PHASES))
+        if handy_waiting and not self.handy_cloud.playing:
+            beat = dict(position=0, bpm=0, mask=[], moving=False)
+        if "stop_in" in beat:
+            cutoff = round(beat["clock"] + beat["stop_in"] - beat.get("delay", 0.), 6)
+            beat["ticks"] = [tick for tick in beat["ticks"] if tick[1] < cutoff]
+        if self.retry_at is not None:
+            state = dict(state, phase="paused", bpm=0, actions=[])
+        elif state and state["bpm"] and beat["mask"]:
+            state = dict(state, bpm=beat["bpm"], pattern=beat["pattern"])
+        settings = self.media.model_dump(mode="json", exclude={"sources"}) if self.media else {}
+        settings["telegram"] = bool(self.media and any(s.startswith("tg:") for s in self.media.sources))
+        handy_status = self.handy_status() if self.owner == ticket else None
+        can_reconnect = self.can_reconnect_handy(ticket)
+        reconnect = self.handy_reconnect if can_reconnect else None
+        reach = None
+        motion = None
+        if handy_status is not None and self.retry_at is None:
+            remaining = self.game.edge_phase_remaining() if self.game else None
+            # The visual preview ends at the same public phase boundary for every hidden outcome.
+            boundary = self.last_ok + remaining if remaining is not None else None
+            motion = self.handy_cloud.motion_view(now, preview_until=boundary)
+            if state and state['phase'] in Session.EDGE_PHASES and self.handy_cloud.armed:
+                reach = self.handy_cloud.effective_stroke if motion is not None else None
+            else:
+                reach = self.handy_cloud.effective_stroke
+        effects = [cue for cue in self.outcome_effects if now - cue['at'] < 1.15] if self.owner == ticket else []
+        manual_motion = []
+        if self.owner == ticket and not self.handy_selected and beat['moving'] and self.retry_at is None:
+            # Keep the far boundary of the last slot for drawing, separately from audible ticks.
+            slots = self.meter.motion_frame(now, preparing=True, lookahead=HORIZON,
+                                           include_before_resume=True).get('ticks', [])
+            start = max(0, bisect_right(slots, now, key=lambda tick: tick[1]) - 1)
+            end = bisect_right(slots, now + HORIZON, key=lambda tick: tick[1]) + 1
+            manual_motion = slots[start:end]
+        return dict(state=state, beat=beat, preset=self.preset, media_settings=settings,
+                    name=self.name, control=self.owner == ticket, available=self.owner is None,
+                    handy_armed=self.handy.armed and self.owner == ticket,
+                    handy_reconnect_version=self.handy_reconnect_version if can_reconnect else None,
+                    handy_reconnect_pending=bool(reconnect and reconnect.connection_id is None),
+                    handy_resume_ready=bool(reconnect and reconnect.connection_id),
+                    handy_selected=self.handy_selected,
+                    handy_status=handy_status,
+                    handy_model=(self.handy_cloud.device_version[1] if self.handy_cloud is not None
+                                 and self.handy_cloud.device_version and self.owner == ticket else None),
+                    handy_effective_stroke=reach.model_dump() if reach is not None else None,
+                    handy_motion=motion, manual_motion=manual_motion, outcome_effects=effects, visual_clock=now,
+                    handy_waiting=handy_waiting,
+                    repost_target=(self.repost_target.model_dump() | {"selection": self.repost_selection}
+                                   if self.repost_target and self.owner == ticket
+                                   else None),
+                    repost_locked=self.repost_locked(),
+                    volume=round(self.meter.volume*100),
+                    media_volume=self.media_volume,
+                    storage_message=self.storage_message)

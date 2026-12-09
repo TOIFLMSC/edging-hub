@@ -1,0 +1,20 @@
+{
+  "name": "edging-hub",
+  "github": {
+    "repository": "TOIFLMSC/edging-hub",
+    "branch": "main",
+    "workflow": "ci.yml",
+    "prefix": "app"
+  },
+  "health_url": "http://127.0.0.1:18764/api/health",
+  "health_timeout_seconds": 45,
+  "poll_seconds": 120,
+  "backup_retry_seconds": 600,
+  "guard_game_start": true,
+  "prune_install_inputs": true,
+  "backup": {
+    "remote": "edging-hub-backups:edging-hub",
+    "keep_nightly": 14,
+    "keep_predeploy": 5
+  }
+}

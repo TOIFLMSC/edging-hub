@@ -1,0 +1,1 @@
+"""Edging Hub local application."""

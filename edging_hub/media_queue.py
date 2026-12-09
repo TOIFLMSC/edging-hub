@@ -1,0 +1,246 @@
+"""Plan metadata in source rounds. Only a displayed item creates a read receipt."""
+import asyncio
+from collections import deque
+from contextlib import aclosing
+from dataclasses import asdict
+from math import isfinite
+from random import Random
+from time import monotonic
+import sqlite3
+
+from .cache import MIB, MediaCache
+from .telegram import Media, TelegramError
+
+
+def needs_video_probe(item):
+    return item.kind == 'video' and (not isfinite(item.duration) or item.duration <= 0)
+
+
+class MediaQueue:
+    def __init__(self, telegram, store, account, settings, *, plan_key, file_limit=None, rng=None):
+        self.telegram, self.store, self.account = telegram, store, account
+        self.settings = settings
+        self.rng = rng or Random()
+        prefix = f"tg:{account}:"
+        self.peers = list(dict.fromkeys(source[len(prefix):] for source in settings.sources
+                                        if source.startswith(prefix) and source[len(prefix):].lstrip("-").isdigit()))
+        self.round = deque()
+        self.batch = deque()
+        self.cursor = {}
+        self.offer = None
+        self.previous = store.last_shown(account)
+        self.plan_key = plan_key
+        self.file_limit = store.settings().media_file_limit_mib * MIB if file_limit is None else file_limit
+        self.durations = {}
+        self.albums = []
+        self.warning = self.plan_error = None
+        self.scan_at = self.scanned_posts = 0
+        self.probe_at = self.probe_index = 0
+        saved = store.media_plan(plan_key)
+        if saved:
+            self.batch.extend((peer, Media(**item)) for peer, item in saved['batch']
+                              if item.get('size', 0) <= self.file_limit)
+            self.cursor.update(saved['cursor'])
+            self.round.extend(saved['round'])
+            self.albums.extend(tuple(album) for album in saved['albums'])
+            self.durations.update(saved.get('durations', {}))
+            self.previous = None
+
+    def save(self):
+        self.store.media_plan(self.plan_key, self.snapshot())
+
+    def snapshot(self, *, without=None, albums=None, batch=None):
+        source = self.batch if batch is None else batch
+        batch = [(peer, item) for peer, item in source if (peer, item) != without]
+        keys = {MediaCache.key(self.account, peer, item) for peer, item in batch if needs_video_probe(item)}
+        return dict(account=self.account,
+                    batch=[(peer, asdict(item)) for peer, item in batch],
+                    durations={key: self.durations[key] for key in keys & self.durations.keys()},
+                    cursor=self.cursor, round=list(self.round), albums=self.albums if albums is None else albums)
+
+    def positions(self):
+        return len({(peer, item.group is not None, item.group if item.group is not None else item.id)
+                    for peer, item in self.batch})
+
+    async def populate(self, limit):
+        if self.positions() >= limit or self.scan_at > monotonic():
+            return False
+        if self.previous:
+            peer, album, last = self.previous
+            if album is not None and peer in self.peers:
+                try:
+                    await self._resume_album(peer, album, last)
+                except TelegramError as exc:
+                    self.scan_at = monotonic() + (exc.retry_after or 5)
+                    self.plan_error = str(exc)
+                    return False
+                self.albums.append((peer, album))
+                if self.batch:
+                    self.cursor[peer] = self.batch[-1][1].id
+            self.previous = None
+        if not self.round:
+            if not self.peers:
+                return False
+            self.round.extend(self.peers)
+            self.rng.shuffle(self.round)
+            self.scanned_posts = 0
+        peer = self.round[0]
+        try:
+            posts = await self._batch(peer, limit - self.positions())
+            self.scanned_posts += posts
+            self.plan_error = None
+        except TelegramError as exc:
+            self.plan_error = str(exc)
+            if exc.retry_after:
+                self.scan_at = monotonic() + exc.retry_after
+                return False
+        self.round.popleft()
+        self.save()
+        if not self.round and not self.scanned_posts:
+            self.scan_at = monotonic() + 5
+        return True
+
+    async def probe_unplanned(self, blocked, limit, ceiling):
+        if self.probe_at > monotonic():
+            return False
+        represented = {peer for peer, _ in self.batch}
+        for offset in range(len(self.peers)):
+            index = (self.probe_index + offset) % len(self.peers)
+            peer = self.peers[index]
+            if peer not in represented:
+                break
+        else:
+            return False
+        candidate = self.replaceable_tail(blocked)
+        if self.positions() >= ceiling and candidate is None:
+            return False
+        self.probe_index = index + 1
+        self.probe_at = monotonic() + 1
+        try:
+            posts = await self._batch(peer, 1)
+        except TelegramError as exc:
+            self.plan_error = str(exc)
+            if exc.retry_after:
+                self.probe_at = monotonic() + exc.retry_after
+            return False
+        if posts and self.positions() > limit:
+            tail = self.replaceable_tail(blocked)
+            if tail:
+                self.rewind_tail(*tail)
+            elif self.positions() > ceiling:
+                self.rewind_tail(peer, [item for owner, item in self.batch if owner == peer])
+                posts = 0
+        self.save()
+        return bool(posts)
+
+    def replaceable_tail(self, blocked):
+        for peer in blocked:
+            last = next((item for owner, item in reversed(self.batch) if owner == peer), None)
+            if not last or (peer, last.group) in self.albums:
+                continue
+            items = [item for owner, item in self.batch if owner == peer and
+                     (item == last or (last.group is not None and item.group == last.group))]
+            if self.offer and self.offer.peer == peer and self.offer.item in items:
+                continue
+            return peer, items
+        return None
+
+    def rewind_tail(self, peer, items):
+        self.batch = deque((p, item) for p, item in self.batch if p != peer or item not in items)
+        before = min(item.id for item in items) - 1
+        self.cursor[peer] = min(self.cursor.get(peer, before), before)
+
+    def drop(self, peer, item, *, replacement=None):
+        batch = deque((p, replacement if (p, m) == (peer, item) else m)
+                      for p, m in self.batch if (p, m) != (peer, item) or replacement is not None)
+        self.store.media_plan(self.plan_key, self.snapshot(batch=batch))
+        self.batch = batch
+        key = MediaCache.key(self.account, peer, item)
+        if replacement is None or MediaCache.key(self.account, peer, replacement) != key:
+            self.durations.pop(key, None)
+
+    async def unread(self, peer, item):
+        boundary = await self.telegram.boundary(peer, expected_account=self.account, item=item)
+        return item.id > boundary and not self.already_shown(peer, item)
+
+    def already_shown(self, peer, item):
+        return self.store.already_shown(self.account, peer, item.id, origin=item.origin)
+
+    def eligible(self, peer, item):
+        if item.kind not in self.settings.formats or self.already_shown(peer, item):
+            return False
+        if item.size > self.file_limit:
+            self.warning = 'Файл превышает лимит размера вложения'
+            return False
+        return item.kind != 'video' or needs_video_probe(item) or item.duration <= self.settings.video_limit
+
+    async def _resume_album(self, peer, group, last):
+        messages = self.telegram.messages(peer, last, expected_account=self.account)
+        tail = []
+        async with aclosing(messages):
+            async for item in messages:
+                if item.group != group:
+                    break
+                if self.eligible(peer, item):
+                    tail.append((peer, item))
+        self.batch.extend((owner, item) for owner, item in tail if item.size <= self.file_limit)
+
+    async def _batch(self, peer, remaining=3):
+        boundary = await self.telegram.boundary(peer, expected_account=self.account)
+        after = max(boundary, self.cursor.get(peer, 0))
+        messages = self.telegram.messages(peer, after, expected_account=self.account)
+        limit = min(remaining, self.rng.randint(2, 3))
+        items = []
+        boundaries = {None: boundary}
+        posts, last_group, scanned = 0, None, 0
+        async with aclosing(messages):
+            async for item in messages:
+                same_album = item.group is not None and item.group == last_group
+                if (posts >= limit or scanned >= 256) and not same_album:
+                    break
+                after = item.id
+                scanned += 1
+                if not self.eligible(peer, item):
+                    continue
+                if item.topic not in boundaries:
+                    boundaries[item.topic] = await self.telegram.boundary(peer, expected_account=self.account, item=item)
+                if item.id <= boundaries[item.topic]:
+                    continue
+                if not same_album:
+                    posts += 1
+                last_group = item.group
+                items.append((peer, item))
+        # A failed metadata request never leaves a cursor ahead of the queued items.
+        self.cursor[peer] = after
+        self.batch.extend((owner, item) for owner, item in items if item.size <= self.file_limit)
+        return posts
+
+class ReadDelivery:
+    def __init__(self, store, telegram):
+        self.store, self.telegram = store, telegram
+        self.wake = asyncio.Event()
+
+    async def flush(self):
+        pending = self.store.pending_reads()
+        if not pending:
+            return
+        account = await self.telegram.account()
+        for owner, peer, topic, message in pending:
+            if owner == account:
+                try:
+                    await self.telegram.mark_read(peer, message, expected_account=owner, topic=topic or None)
+                except TelegramError:
+                    continue
+                self.store.delivered(owner, peer, topic, message)
+
+    async def run(self):
+        while True:
+            self.wake.clear()
+            try:
+                await self.flush()
+            except (TelegramError, sqlite3.OperationalError):
+                pass  # Durable work remains eligible after a reconnect or store recovery.
+            try:
+                await asyncio.wait_for(self.wake.wait(), timeout=10)
+            except TimeoutError:
+                pass
