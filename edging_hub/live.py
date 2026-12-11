@@ -643,6 +643,10 @@ class LiveGame:
             raise HTTPException(409, 'Дождитесь общего старта Handy и метронома')
         was_paused = self.state['phase'] == 'paused'
         rearm_handy = False
+        if cmd.action == "resume" and cmd.civet_browser_link is not None:
+            link = self.browser_civet_link(cmd.ticket)
+            if link is None or cmd.civet_browser_link != link[0].binding(link[1]):
+                raise HTTPException(409, "Поток Civet изменился. Проверьте подключение и повторите продолжение")
         if cmd.action == 'resume' and self.handy_cloud is not None:
             attempt = self.handy_reconnect
             if was_paused and (attempt or cmd.handy):

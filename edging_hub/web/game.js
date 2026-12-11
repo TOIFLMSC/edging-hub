@@ -421,7 +421,7 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
     const resumeCivet=action==='resume' ? civet.startOptions().civet_browser_link : undefined;
     busy=true;
     finishButton.disabled=true;
-    const rearmingHandy=action==='resume' && (frame?.handy_resume_ready || handy.preparedToResume());
+    const rearmingHandy=action==='resume' && frame?.handy_resume_ready;
     const resumingHandy=action==='resume' && (frame?.handy_armed || rearmingHandy);
     const waitsForStroke=action==='play' || resumingHandy;
     if (action==='resume' || action==='claim') startingAudio=sound.arm();
@@ -439,10 +439,8 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
       }
       if (resumingHandy) {
         fields=handy.confirmedOptions();
-        if (rearmingHandy) {
-          fields.handy=true;
-          if (resumeCivet) fields.civet_browser_link=resumeCivet;
-        }
+        if (rearmingHandy) fields.handy=true;
+        if (resumeCivet) fields.civet_browser_link=resumeCivet;
         await requireHandyAudio(startingAudio);
       }
       if (disposed) return false;

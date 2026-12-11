@@ -122,7 +122,8 @@ def test_browser_civet_game_loses_handy_and_does_not_restart_on_recovery(tmp_pat
             assert app.state.live.view(ticket)["civet_handy_lost"]
 
 
-def test_previous_resume_cannot_use_recovered_civet_generation(tmp_path):
+@pytest.mark.parametrize("rearming", [False, True])
+def test_previous_resume_cannot_use_recovered_civet_generation(tmp_path, rearming):
     store = Store(tmp_path / "hub.sqlite3")
     preset = store.save(Preset(name="Civet fixture", warmup_enabled=False))
     transport = BrowserTransport()
@@ -139,14 +140,21 @@ def test_previous_resume_cannot_use_recovered_civet_generation(tmp_path):
     peer = transport.peer = BrowserConnection(None, BrowserHello(ticket=ticket, device="fixture-civet"))
     capture.stream.state = "streaming"
     capture.stream.sample = Sample(capture.stream.clock(), 1, 1, 7.9, "fresh")
-    attempt = live.begin_handy_reconnect(ticket, live.game.id, live.handy_reconnect_version)
-    attempt.connection_id = cloud.connection_id
+    if rearming:
+        attempt = live.begin_handy_reconnect(ticket, live.game.id, live.handy_reconnect_version)
+        attempt.connection_id = cloud.connection_id
+    else:
+        cloud.armed = True
+        live.handy_selected = True
+        live.civet_handy_link = (peer, capture.stream.gaps)
     expected = peer.binding(capture.stream.gaps)
     capture.stream.gaps += 1
     capture.stream.sample = Sample(capture.stream.clock(), 2, 2, 7.9, "fresh")
+    if not rearming:
+        live.tick()
     with pytest.raises(HTTPException, match="Поток Civet изменился"):
         live.command(Command(ticket=ticket, game=live.game.id, action="resume", command_id="old-resume",
-                             handy=True, handy_stroke=cloud.stroke, handy_connection=cloud.connection_id,
+                             handy=rearming, handy_stroke=cloud.stroke, handy_connection=cloud.connection_id,
                              civet_browser_link=expected))
     assert live.state["phase"] == "paused" and not cloud.armed
     live.tick()
