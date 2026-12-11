@@ -172,15 +172,19 @@ class Store:
             plan, state = map(json.loads, row)
             events = [json.loads(data) for (data,) in db.execute(
                 "SELECT data FROM game_events WHERE game=? ORDER BY seq", (key,))]
-            return state | {"targets": plan["targets"], "nominal": plan["nominal"], "journal": events}
+            result = state | {"targets": plan["targets"], "nominal": plan["nominal"], "journal": events}
+            if plan.get("civet_mode") == "service":
+                result["civet_mode"] = "service"
+            return result
 
     def history(self):
         with closing(self.connect()) as db:
             return [
                 {"id": key, "preset": name, "reason": reason, "elapsed": elapsed}
-                for key, name, reason, elapsed in db.execute("""
+                | ({"civet_mode": mode} if mode == "service" else {})
+                for key, name, reason, elapsed, mode in db.execute("""
                     SELECT id, json_extract(plan, '$.preset.name'), reason,
-                           json_extract(state, '$.elapsed')
+                           json_extract(state, '$.elapsed'), coalesce(json_extract(plan, '$.civet_mode'), 'battle')
                     FROM games WHERE reason IS NOT NULL ORDER BY rowid DESC
                 """)
             ]

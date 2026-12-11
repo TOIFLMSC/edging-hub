@@ -162,3 +162,4 @@ class SettingsInput(Model):
 
 class Settings(SettingsInput):
     handy_stroke: StrokeRange = Field(default_factory=StrokeRange)
+    civet_recording: bool = True

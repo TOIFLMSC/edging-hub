@@ -47,6 +47,8 @@ class State:
     confirmed_full_bpm: int = 0
     edge_confirmation: str = "automatic"
     edge_auto_confirm: bool = True
+    edge_window: int = 0
+    civet_fallback: bool = False
     ruin_started: float = 0
     controls_locked_until: float = 0
     rest_event: str | None = None
@@ -91,8 +93,9 @@ class Session:
 
     @classmethod
     def start(cls, preset: Preset, rng: Random | None = None, *, store: Store, max_bpm=160,
-              preset_id=None, revision=None, full_bpm=None):
-        return cls(preset, rng or Random(), store, max_bpm, preset_id, revision, full_bpm=full_bpm)
+              preset_id=None, revision=None, full_bpm=None, civet_mode="battle"):
+        return cls(preset, rng or Random(), store, max_bpm, preset_id, revision,
+                   full_bpm=full_bpm, civet_mode=civet_mode)
 
     @classmethod
     def duration_sample(cls, preset, rng, max_bpm):
@@ -121,7 +124,7 @@ class Session:
                 run._advance_to(max(run._s.time, due))
         return None
 
-    def __init__(self, preset, rng, store, max_bpm, preset_id, revision, *, full_bpm=None):
+    def __init__(self, preset, rng, store, max_bpm, preset_id, revision, *, full_bpm=None, civet_mode="battle"):
         self.id = str(uuid4())
         self._preset = Preset.model_validate(preset.model_dump())
         self._rng, self._store = rng, store
@@ -137,6 +140,8 @@ class Session:
         self._s = State(tempo=initial, base_bpm=initial, edge_auto_confirm=self._preset.edge.auto_confirm)
         self._lock = RLock()
         self._events = []
+        self.on_transition = None
+        self._civet_wait = False
         self._log("started")
         if self._opening:
             self._begin_phase("warmup", self._opening)
@@ -147,7 +152,7 @@ class Session:
         if store is not None:
             plan = dict(preset=self._preset.model_dump(mode="json"), preset_id=preset_id,
                         revision=revision, max_bpm=max_bpm, targets=self._targets,
-                        nominal=self._nominal, final=self._final)
+                        nominal=self._nominal, final=self._final, civet_mode=civet_mode)
             store.record_game(self.id, self.public_state(), self._events, plan=plan)
             self._events.clear()
 
@@ -294,6 +299,8 @@ class Session:
 
     def _bpm(self):
         s = self._s
+        if s.phase == "edge_ready" and s.civet_fallback:
+            return 0
         if (s.paused or s.phase in {"rest", "question", "finished", "final", "ruin_manual", "ruin_final_rest", "lube"}
                 or s.phase == "play" and s.pattern == "red_light"):
             return 0
@@ -348,7 +355,11 @@ class Session:
                 view["pattern"] = "edge_hold" if s.phase == "edge_hold" else "edge_approach"
             if s.phase == "edge_ready":
                 view["edge_confirm_allowed"] = self._edge_confirm_allowed()
-                view["auto_confirm"] = s.edge_auto_confirm
+                view["auto_confirm"] = s.edge_auto_confirm and not self.civet_wait
+                if self.civet_wait:
+                    view["civet_wait"] = True
+                if s.civet_fallback:
+                    view["civet_fallback"] = True
             if s.phase == "full_active":
                 view["full_confirm_allowed"] = self._full_confirm_allowed()
             if s.phase in {"full_active", "full_cooldown", "ruin_recovery", "ruin_active"}:
@@ -424,16 +435,41 @@ class Session:
     def media_shown(self, command_id, *, at):
         return self._transition(at, "media:"+command_id, "shown")
 
-    def handle(self, command_id, action, *, at=None, repeat=False):
+    def handle(self, command_id, action, *, at=None, repeat=False, input_clock=None, received_ns=None):
         if not isinstance(command_id, str) or not command_id:
             raise ValueError("Команде нужен ID")
         if action not in {*self.KEYS, "pause", "resume", "continue", "end", "wait_for_e", "enable_edge_timer", "confirm_edge",
                           "confirm_full", "confirm_ruin_active", "confirm_lube", "stop_session", "revoke_access",
                           "system_pause"}:
             raise ValueError("Неизвестная команда")
-        return self._transition(at, command_id, action, repeat)
+        return self._transition(at, command_id, action, repeat, input_clock, received_ns)
 
-    def _transition(self, at, command=None, action=None, repeat=False):
+    @property
+    def edge_window(self):
+        return self._s.edge_window
+
+    def use_civet_wait(self, enabled):
+        self._civet_wait = bool(enabled)
+
+    @property
+    def civet_wait(self):
+        return self._civet_wait
+
+    @property
+    def edge_context(self):
+        s = self._s
+        if s.source == "final":
+            return "final-"+self._final
+        return "approach-"+s.edge_outcome if s.edge_outcome in {"ruin","full"} else "edge"
+
+    def civet_edge(self, identifier, window, *, at):
+        return self._transition(at, "civet:" + identifier, "civet_confirm", sensor_window=window)
+
+    def civet_fallback(self, *, at):
+        return self._transition(at, f"civet-fallback:{self.edge_window}", "civet_fallback")
+
+    def _transition(self, at, command=None, action=None, repeat=False, input_clock=None, received_ns=None,
+                    sensor_window=None):
         with self._lock:
             at = self._s.wall if at is None else at
             if not math.isfinite(at) or at < 0:
@@ -443,20 +479,37 @@ class Session:
             # Late deliveries serialize at the current instant. The command receipt
             # and all timer transitions in this call commit in a single transaction.
             before, rng_before = deepcopy(self._s), self._rng.getstate()
+            notice = None
             try:
                 self._advance_to(max(at, self._s.wall))
-                if action and not repeat:
+                phase_at_command = "paused" if self._s.paused else self._s.phase
+                before_action = len(self._events)
+                if action == "civet_confirm":
+                    if (sensor_window == self.edge_window and not self._s.civet_fallback
+                            and self._edge_confirm_allowed() and self._s.last_auto != self._s.time):
+                        self._hold_edge("civet")
+                elif action == "civet_fallback":
+                    if self._edge_confirm_allowed():
+                        self._s.civet_fallback = True
+                        self._log("civet_manual_wait", event="edge")
+                elif action and not repeat:
                     self._command(action)
                 if self._events or command is not None:
                     if not self._store.record_game(self.id, self.public_state(), self._events, command=command):
                         self._s = before
                         self._rng.setstate(rng_before)
+                    elif self.on_transition is not None:
+                        notice = dict(action=action, command=command, input_clock=input_clock,
+                                      phase=phase_at_command, events=self._events.copy(),
+                                      effects=self._events[before_action:], received_ns=received_ns)
             except BaseException:
                 self._s = before
                 self._rng.setstate(rng_before)
                 raise
             finally:
                 self._events.clear()
+            if notice is not None:
+                self.on_transition(**notice)
             return self.public_state()
 
     def _advance_to(self, wall):
@@ -568,6 +621,8 @@ class Session:
             self._finish("access_revoked")
             return
         if action in {"wait_for_e", "enable_edge_timer"}:
+            if self.civet_wait:
+                return
             enabled = action == "enable_edge_timer"
             if enabled != s.edge_auto_confirm:
                 s.edge_auto_confirm = enabled
@@ -670,6 +725,8 @@ class Session:
 
     def _begin(self, event, source, length):
         s = self._s
+        s.edge_window += 1
+        s.civet_fallback = False
         countdown, duration = length
         s.event, s.source, s.event_duration = "edge", source, duration
         if source == "penalty":
@@ -763,7 +820,7 @@ class Session:
             self._start_standard()
         elif s.phase == "countdown":
             self._begin_phase("edge_ready", math.inf)
-            if s.edge_auto_confirm:
+            if s.edge_auto_confirm and not self.civet_wait:
                 self._arm_edge_timer()
             self._log("edge_ready", event="edge", source=s.source)
         elif s.phase == "edge_ready":

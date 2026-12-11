@@ -3,6 +3,8 @@ import {TelegramPlayer} from './media.js';
 import {GifPlayer} from './gif-player.js';
 import {BrowserMetronome, ServerClock} from './browser-metronome.js';
 import {handyPanel} from './handy.js';
+import {civetMotion,civetPanel} from './civet.js';
+import {civetMarkers} from './civet-calibration.js';
 import {gameMotion} from './game-motion.js';
 
 const phases = {warmup:'Вступление',play:'Игра', countdown:'Подготовка', edge_ready:'Ожидание подтверждения',
@@ -111,6 +113,8 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
       <span id="game-exit-help" hidden>Активная сессия приостановится</span>
       <button type="button" data-hide-media aria-label="Скрыть медиа" aria-pressed="false" title="Скрыть медиа">${icon('eye')}</button>
       <button type="button" data-open-handy aria-expanded="false" aria-controls="game-handy" hidden>Handy</button>
+      <button type="button" data-open-civet aria-expanded="false" aria-controls="game-civet" hidden>Civet</button>
+      <button type="button" data-stop-session hidden>Завершить</button>
     </div>
       <div class="glass session-card"><small data-name></small></div>
       <div class="task-card glass" data-task hidden role="complementary" aria-label="Текущее задание">
@@ -126,7 +130,13 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
         aria-pressed="false" disabled><span aria-hidden="true">♥</span> <span aria-hidden="true">L</span></button>
       </div><div class="marker-controls"><button data-action="E" aria-label="E · Edge" title="Отметить Edge (E)">E<span> · Edge</span></button>
       <button data-action="R" aria-label="R · Ruin" title="Отметить Ruin (R)">R<span> · Ruin</span></button><button data-action="O" aria-label="O · Premature orgasm" title="Отметить ранний оргазм (O)">O<span> · Ранний</span></button></div></div>
-    <div class="hud bottom-right"><canvas class="motion-scene" width="112" height="144" aria-hidden="true" hidden></canvas>
+    <div class="hud bottom-right"><div class="motion-pair"><canvas class="motion-scene" width="112" height="144" aria-hidden="true" hidden></canvas>
+      <div class="glass civet-motion" data-civet-motion role="group" aria-label="Давление Civet" hidden>
+        <span class="civet-probe" aria-hidden="true"></span><span data-civet-value>Нет данных</span>
+      </div></div>
+      <small class="glass" data-civet-hint role="status" hidden></small>
+      <button type="button" data-civet-false hidden>Ложный Edge</button>
+      <button type="button" data-civet-artifact hidden>Пометить помеху</button>
       <div class="glass" data-counts></div>
       <small class="glass" data-media-status>Медиа не выбрано</small>
       <a class="glass" data-telegram-link target="_blank" rel="noopener noreferrer" hidden>Открыть в Telegram</a>
@@ -153,14 +163,14 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
       <p data-cue hidden></p><button data-primary class="primary"></button>
       <label class="edge-auto" data-edge-auto hidden>
         <input type="checkbox" aria-label="Автоподтверждение Edge"><span></span>
-      </label>
-      <button data-end>Завершить</button></div>
+      </label></div>
     <small class="game-error" data-storage role="status"></small><small class="game-error" data-error role="status"></small>
     <div class="beat-readout glass" data-beat-readout hidden><span data-pattern></span><strong data-bpm>0 BPM</strong><small data-tempo-cap hidden></small></div>
     <div class="beat-track" aria-label="Дорожка метронома"><div class="beats"></div><i class="pointer"></i></div>`;
   main.append(stage);
   const q = selector=>stage.querySelector(selector);
   const updateMotion=gameMotion(stage,q('.motion-scene'),q('.motion-effects'));
+  const updateCivetMotion=civetMotion(q('[data-civet-motion]'));
   const handyButton=q('[data-open-handy]');
   const handy=handyPanel(api,{session:()=>({ticket,game:gameId}),stop:()=>send('handy_stop'),managed:Boolean(account),
     onMode(withHandy,label) {
@@ -175,13 +185,20 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
   handy.form.classList.add('glass');
   handy.form.hidden=true;
   stage.append(handy.form);
+  const civet=civetPanel(api,q('[data-open-civet]'),()=>ticket,()=>gameId,handy.usesHandy);
+  const serviceMarks=civetMarkers(api,()=>ticket);
+  q('.bottom-left').append(serviceMarks);
+  stage.append(civet.panel);
+  q('[data-open-civet]').addEventListener('click',()=>showHandy(false));
   function showHandy(open) {
+    if (open) civet.show(false);
     handy.form.hidden=!open;
     handyButton.setAttribute('aria-expanded',String(open));
     if (open) handy.load();
   }
   handyButton.onclick=()=>showHandy(handy.form.hidden);
   const primary=q('[data-primary]'), pause=q('[data-pause]'), video=q('video'), picture=q('img');
+  const finishButton=q('[data-stop-session]');
   const localCanvas=q('[data-local-gif]');
   const heart=q('[data-repost]'), repostStatus=q('[data-repost-status]');
   const edgeAuto=q('[data-edge-auto] input');
@@ -395,10 +412,12 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
     if (serverClock.lastProbe && serverClock.noticeDelay(performance.now())===null) throw Error(handyClockError);
     if (document.visibilityState!=='visible') throw Error('Вернитесь во вкладку игры, чтобы запустить Handy');
   }
-  async function command(action, startingAudio) {
+  async function command(action, startingAudio, inputAt=null) {
     if (busy || disposed || !ticket) return false;
     if (action==='resume' && (handy.reconnectPending() || frame?.handy_reconnect_pending)) return false;
+    const inputClock=inputAt===null ? null : serverClock.inputEstimate(inputAt);
     busy=true;
+    finishButton.disabled=true;
     const rearmingHandy=action==='resume' && (frame?.handy_resume_ready || handy.preparedToResume());
     const resumingHandy=action==='resume' && (frame?.handy_armed || rearmingHandy);
     const waitsForStroke=action==='play' || resumingHandy;
@@ -412,7 +431,7 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
         if (disposed) return false;
       }
       if (action==='play') {
-        fields={preset:preset.id,...await handy.startOptions()};
+        fields={preset:preset.id,...await handy.startOptions(),...civet.startOptions()};
         if (fields.handy) await requireHandyAudio(startingAudio);
       }
       if (resumingHandy) {
@@ -421,6 +440,7 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
         await requireHandyAudio(startingAudio);
       }
       if (disposed) return false;
+      if (inputClock) fields.input_clock=inputClock;
       const response=await send(action,fields);
       if (disposed) return false;
       gameId=response.id;
@@ -437,6 +457,7 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
     finally {
       if (waitsForStroke) handy.form.inert=false;
       busy=false;
+      finishButton.disabled=false;
     }
   }
 
@@ -608,7 +629,7 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
   }
   function syncPromptTimer() {
     const phase=state?.phase;
-    const visible=phase==='edge_ready' && frame?.control;
+    const visible=phase==='edge_ready' && frame?.control && !state.civet_wait;
     const enabled=visible && state.auto_confirm;
     if (!visible || timerChange?.phase!==phase || (timerChange?.sent && timerChange.enabled===enabled)) timerChange=null;
     q('[data-edge-auto]').hidden=!visible;
@@ -638,11 +659,33 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
     const incoming=data.state;
     state=incoming && (incoming.phase!=='finished' || incoming.id===gameId) ? incoming : null;
     if (state) gameId=state.id;
+    stage.toggleAttribute('data-ready',!state);
     beat=state?data.beat:null; received=performance.now();
     dots.hidden=!beat?.mask.length;
     const phase=state?.phase;
     handyButton.hidden=!ticket || !(data.control || (!state && data.available));
     if (handyButton.hidden && !handy.form.hidden) showHandy(false);
+    civet.update(Boolean(data.civet_available && !handyButton.hidden && !data.civet_blind),Boolean(state));
+    serviceMarks.hidden=!data.civet_markers;
+    const civetSample=data.civet_motion?.sample;
+    const age=civetSample ? serverClock.frameAge(civetSample.received_ns/1e9,performance.now()) : null;
+    updateCivetMotion(data.control ? data.civet_motion : null,age===null?null:age*1000);
+    const falseEdge=q('[data-civet-false]');
+    falseEdge.hidden=!data.civet_auto_id;
+    falseEdge.onclick=()=>send('civet_false_edge',{civet_candidate:data.civet_auto_id})
+      .catch(err=>{error.textContent=err.message;});
+    const artifact=q('[data-civet-artifact]');
+    artifact.hidden=!(data.control && data.civet_blind && state && phase!=='finished');
+    artifact.onclick=async()=>{
+      artifact.disabled=true;
+      try { await api('civet/calibration/marker','POST',{ticket,kind:'movement'});error.textContent='Метка помехи записана'; }
+      catch(err) {error.textContent=err.message;}
+      finally {artifact.disabled=false;}
+    };
+    const civetHint=q('[data-civet-hint]');
+    civetHint.hidden=!(data.civet_hint || state?.civet_fallback);
+    civetHint.textContent=state?.civet_fallback ? 'Движение заблокировано. Подтверди Edge вручную.'
+      : data.civet_hint==='early' ? 'Civet · возможен ранний Edge' : 'Civet · проверь начало Edge';
     handy.updateGame(Boolean(state),Boolean(data.handy_armed),data.handy_status,data.handy_effective_stroke,
       data.handy_reconnect_version ?? null,Boolean(data.handy_resume_ready));
     if (!data.control || phase==='paused') pauseRequested=false;
@@ -710,13 +753,13 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
       fullConfirm?'Я кончил':edgeReady?'Да (Z)':'Продолжить';
     primary.hidden=!!state && !claim && (!(question || ready) || !data.control);
     primary.disabled=!ticket || !!startup || (data.handy_waiting && !claim) || (edgeReady && !state.edge_confirm_allowed);
-    primary.onclick=()=>!state?startGame():command(claim?'claim':fullConfirm?'confirm_full':
+    primary.onclick=event=>!state?startGame():command(claim?'claim':fullConfirm?'confirm_full':
       ruinConfirm?'confirm_ruin_active':lubeConfirm?'confirm_lube':
-        edgeReady?'confirm_edge':'continue');
+        edgeReady?'confirm_edge':'continue',undefined,event.timeStamp);
     q('[data-edge-countdown]').hidden=phase!=='countdown';
     if (phase==='countdown') q('[data-edge-countdown] strong').textContent=state.seconds_left;
     syncPromptTimer();
-    q('[data-end]').hidden=!question || !data.control;
+    finishButton.hidden=!state || phase==='finished' || !data.control;
     syncMedia();
     if (phase==='finished') finishView();
   }
@@ -734,7 +777,14 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
       handyButton.focus();
       return;
     }
+    if (e.key==='Escape' && !civet.panel.hidden) {
+      e.preventDefault();
+      civet.show(false);
+      q('[data-open-civet]').focus();
+      return;
+    }
     if (handy.form.contains(e.target) && e.code!=='KeyP') return;
+    if (civet.panel.contains(e.target) && e.code!=='KeyP') return;
     if (e.key==='Escape' && !mixer.hidden) {
       e.preventDefault();
       showMixer(false);
@@ -744,7 +794,7 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
         e.target.matches('textarea,select,input:not([type="range"]):not([type="file"]):not([type="checkbox"]),[contenteditable="true"]')) return;
     if (e.code==='KeyZ' && state?.phase==='edge_ready' && !primary.hidden && !primary.disabled) {
       e.preventDefault();
-      primary.click();
+      command('confirm_edge',undefined,e.timeStamp);
       return;
     }
     if (e.code==='KeyL' && !heart.disabled) {
@@ -753,14 +803,14 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
       return;
     }
     const marker=keys.find(k=>'Key'+k.dataset.action===e.code);
-    if (marker && !marker.disabled && state) {e.preventDefault();marker.click();}
+    if (marker && !marker.disabled && state) {e.preventDefault();command(marker.dataset.action,undefined,e.timeStamp);}
     if (e.code==='KeyP') {
       e.preventDefault();
       if (!state) primary.click();
       else if (!pause.disabled) pause.click();
     }
   }
-  for (const key of keys) key.onclick=()=>command(key.dataset.action);
+  for (const key of keys) key.onclick=event=>command(key.dataset.action,undefined,event.timeStamp);
   edgeAuto.onchange=async()=>{
     const change={enabled:edgeAuto.checked,phase:state.phase,sent:false};
     timerChange=change;
@@ -772,11 +822,11 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
     else timerChange=null;
     syncPromptTimer();
   };
-  pause.onclick=()=>command(state.phase==='paused'?'resume':'pause');
+  pause.onclick=event=>command(state.phase==='paused'?'resume':'pause',undefined,event.timeStamp);
   mixerButton.onclick=()=>showMixer(mixer.hidden);
   mixerClose.onclick=()=>showMixer(false);
   soundButton.onclick=()=>sound.arm();
-  q('[data-end]').onclick=()=>command('end');
+  finishButton.onclick=event=>command('stop_session',undefined,event.timeStamp);
   previousMedia.onclick=()=>telegram.navigate(-1);
   nextMedia.onclick=()=>telegram.navigate(1);
   eye.onclick=()=>{
@@ -798,6 +848,8 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
   }
   function dispose() {
     disposed=true;
+    updateCivetMotion(null);
+    civet.show(false);
     startup?.abort();
     clearTimeout(retry); cancelAnimationFrame(raf); socket?.close(); syncMedia(); clearMedia();
     sound.close();
@@ -806,6 +858,9 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
     window.removeEventListener('pagehide',sleep); window.removeEventListener('pageshow',wake);
   }
   function sleep() {
+    updateCivetMotion(null);
+    serviceMarks.hidden=true;
+    civet.show(false);
     sleeping=true; clearTimeout(retry); sound.silence(); syncMedia(); socket?.close();
   }
   function wake(event) {
@@ -866,6 +921,10 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
       ticket=null;
       sound.silence();
       showHandy(false); handyButton.hidden=true;
+      civet.update(false,false);
+      updateCivetMotion(null);
+      serviceMarks.hidden=true;
+      finishButton.hidden=true;
       frame={...frame,control:false}; pauseRequested=false; syncMedia(); clearMedia();
       showMixer(false,false); mixerButton.hidden=true;
       syncPromptTimer();
