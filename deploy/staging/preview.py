@@ -115,6 +115,11 @@ class ContainerPreview:
             sleep(.5)
         return False
 
+    def container_state(self, build):
+        name = self.name(build)
+        return docker("container", "ls", "--all", "--filter", f"name=^/{name}$",
+                      "--format", "{{.State}}").stdout.strip()
+
     def stop(self, build):
         docker("stop", "--time", "20", self.name(build))
 
@@ -174,8 +179,11 @@ class ContainerPreview:
 
     def reconcile_interrupted(self, state):
         pending = state["pending"]
-        health = self.health()
-        if health.get("revision") == pending["revision"]:
+        container_state = self.container_state(pending)
+        if container_state == "running":
+            health = self.health()
+            if health.get("revision") != pending["revision"]:
+                return False
             try:
                 if (health.get("status"), health.get("account_mode")) != ("ok", "managed"):
                     raise ValueError("the interrupted release is not healthy")
@@ -187,6 +195,8 @@ class ContainerPreview:
                 self.save({"live": pending, "previous": state["live"], "pending": None})
                 self.retire(state.get("previous"), state["live"], pending)
                 return True
+        elif container_state not in {"", "created", "exited", "dead"}:
+            return False
         self.recover(state)
         return True
 
@@ -251,7 +261,7 @@ class ContainerPreview:
                 state = self.read()
             live = state["live"]
             if live is not None and not self.health():
-                activity = docker("inspect", "--format", "{{.State.Status}}", self.name(live)).stdout.strip()
+                activity = self.container_state(live)
                 if activity in {"created", "exited"}:
                     self.start_previous(live)
                     if not self.wait(live):

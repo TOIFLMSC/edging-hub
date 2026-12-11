@@ -151,6 +151,10 @@ def test_interrupted_switch_never_removes_active_candidate(monkeypatch, tmp_path
     pending = {"run": 12, "pr": 42, "revision": "2" * 40}
     state = {"live": old, "pending": pending}
     runtime.save(state)
+    monkeypatch.setattr(runtime, "container_state", lambda build: "running" if build == pending else "")
+    monkeypatch.setattr(runtime, "health", lambda: {})
+    assert not runtime.reconcile_interrupted(state)
+    assert runtime.read() == state
     monkeypatch.setattr(runtime, "health", lambda: {
         "status": "ok", "account_mode": "managed", "revision": pending["revision"], "active_game": True,
     })
@@ -164,3 +168,25 @@ def test_interrupted_switch_never_removes_active_candidate(monkeypatch, tmp_path
     runtime.feed = SimpleNamespace(check_current=lambda candidate: None)
     assert runtime.reconcile_interrupted(state)
     assert runtime.read() == {"live": pending, "previous": old, "pending": None}
+
+
+def test_interrupted_switch_cannot_admit_another_container_of_the_same_revision(monkeypatch, tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / "deploy/pull-cd"))
+    monkeypatch.syspath_prepend(str(root / "deploy/staging"))
+    import preview
+
+    runtime = preview.ContainerPreview(tmp_path, None, {})
+    live = {"run": 11, "pr": 41, "revision": "1" * 40}
+    pending = {**live, "run": 12}
+    state = {"live": live, "pending": pending}
+    runtime.save(state)
+    monkeypatch.setattr(runtime, "container_state", lambda build: "running" if build == live else "")
+    monkeypatch.setattr(runtime, "health", lambda: {
+        "status": "ok", "account_mode": "managed", "revision": live["revision"], "active_game": False,
+    })
+    monkeypatch.setattr(runtime, "retire", lambda build, *retained: None)
+    monkeypatch.setattr(runtime, "start_previous", lambda build: None)
+    monkeypatch.setattr(runtime, "wait", lambda build: build == live)
+    assert runtime.reconcile_interrupted(state)
+    assert runtime.read() == {"live": live, "pending": None, "rejected_run": pending["run"]}
