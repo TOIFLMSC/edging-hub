@@ -265,6 +265,35 @@ def test_create_user_under_existing_profiles_directory_and_cleanup_on_error(tmp_
     assert (accounts.profile_path(user) / "hub.sqlite3").is_file()
 
 
+def test_approved_https_origin_supports_account_profile_and_live_websocket(tmp_path):
+    accounts = Accounts.prepare(tmp_path)
+    public = "https://hub.example.test"
+    app = create_account_app(accounts, public_origin=public)
+    headers = {"origin": public}
+    live = "wss://hub.example.test/api/live/ws"
+    with TestClient(app, base_url=public) as browser:
+        assert browser.get("/api/settings").status_code == 401
+        code = accounts.setup_file.read_text().strip()
+        activated = browser.post("/api/auth/activate", headers=headers,
+                                 json={"username": "admin", "code": code, "password": PASSWORD})
+        assert activated.status_code == 200
+        assert {"secure", "httponly", "samesite=strict"} <= set(
+            activated.headers["set-cookie"].lower().split("; "))
+        assert browser.put("/api/settings", headers=headers, json={"max_bpm": 120}).status_code == 200
+        foreign = {"origin": "https://hub-test.example.test"}
+        assert browser.put("/api/settings", headers=foreign, json={"max_bpm": 240}).status_code == 403
+        assert browser.get("/api/settings").json()["max_bpm"] == 120
+        with pytest.raises(WebSocketDisconnect) as refused, browser.websocket_connect(
+                live, headers=foreign, subprotocols=ADMIN_PROTOCOLS):
+            pytest.fail("A foreign secure origin was accepted")
+        assert refused.value.code == 1008
+        with browser.websocket_connect(live, headers=headers, subprotocols=ADMIN_PROTOCOLS) as socket:
+            assert socket.receive_json()["ticket"]
+        assert browser.get("/api/health", headers={"host": "outside.invalid"}).status_code == 400
+        assert browser.get("http://hub.example.test/api/health").status_code == 400
+        assert browser.get("http://127.0.0.1/api/health").status_code == 200
+
+
 def test_websocket_requires_session_and_disconnects_when_access_is_revoked(tmp_path):
     accounts = Accounts.prepare(tmp_path)
     with TestClient(create_account_app(accounts), base_url=ORIGIN) as client:

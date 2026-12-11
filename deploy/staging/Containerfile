@@ -1,0 +1,12 @@
+# The operator supplies the digest-pinned official Python image.
+ARG PYTHON_IMAGE
+FROM ${PYTHON_IMAGE}
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/* \
+    && python -m venv /opt/preview/runtime
+COPY adapter.py /opt/preview/adapter.py
+RUN --network=none --mount=type=bind,source=install-inputs,target=/wheels,readonly \
+    /opt/preview/runtime/bin/pip install --no-index --find-links=/wheels /wheels/edging_hub-*.whl
+ENV PYTHONDONTWRITEBYTECODE=1
+USER 10000:10000
+ENTRYPOINT ["/opt/preview/runtime/bin/python", "-m", "edging_hub"]

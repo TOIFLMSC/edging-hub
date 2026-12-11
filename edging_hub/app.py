@@ -12,8 +12,6 @@ from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocke
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
-from starlette.datastructures import Headers
-from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.routing import Route
 
 from .account_handy import ConnectionKey, DeviceEdit
@@ -30,19 +28,7 @@ from .player_media import player_media_router
 from .prefetch import Prefetch
 from .telegram import Telegram, TelegramError
 from .telegram_routes import telegram_router
-
-
-class LocalWebSocketOrigin:
-    def __init__(self, app):
-        self.app = app
-
-    async def __call__(self, scope, receive, send):
-        if scope["type"] == "websocket":
-            headers = Headers(scope=scope)
-            if headers.get("origin") != "http://" + headers.get("host", ""):
-                await send({"type": "websocket.close", "code": 1008})
-                return
-        await self.app(scope, receive, send)
+from .web_origin import WebOrigin, public_https_origin
 
 
 class WebFiles(StaticFiles):
@@ -70,7 +56,8 @@ class HandyReconnectRequest(BaseModel):
 
 
 def create_app(path: Path, *, telegram=None, handy_output=None, handy_cloud=None,
-               deployment_root=None, handy_keys=None) -> FastAPI:
+               deployment_root=None, handy_keys=None, public_origin=None) -> FastAPI:
+    public_origin = public_https_origin(public_origin)
     revision = os.getenv('PULL_CD_REVISION')
     store = Store(path, create=revision is None)
     live = LiveGame(store, handy_output=handy_output, handy_cloud=handy_cloud)
@@ -111,8 +98,7 @@ def create_app(path: Path, *, telegram=None, handy_output=None, handy_cloud=None
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.live = live
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
-    app.add_middleware(LocalWebSocketOrigin)
+    app.add_middleware(WebOrigin, public_origin=public_origin)
     app.include_router(telegram_router(telegram))
     app.include_router(player_media_router(live, telegram, delivery, buffer))
 
@@ -125,7 +111,7 @@ def create_app(path: Path, *, telegram=None, handy_output=None, handy_cloud=None
     async def local_commands(request: Request, call_next):
         if request.method not in {"GET", "HEAD"}:
             origin = request.headers.get("origin")
-            if origin and origin != f"http://{request.headers.get('host')}":
+            if origin and origin != WebOrigin.origin(request.scope, public_origin):
                 return JSONResponse({"detail": "Недопустимый источник команды"}, status_code=403)
             if request.headers.get("content-type", "").split(";")[0] != "application/json":
                 return JSONResponse({"detail": "Требуется JSON"}, status_code=415)

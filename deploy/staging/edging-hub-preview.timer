@@ -1,0 +1,9 @@
+[Unit]
+Description=Check for an approved Edging Hub staging build
+
+[Timer]
+OnBootSec=45s
+OnUnitInactiveSec=60s
+
+[Install]
+WantedBy=timers.target

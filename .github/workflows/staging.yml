@@ -1,0 +1,131 @@
+name: Prepare staging
+run-name: "Stage PR #${{ inputs.pr }} @ ${{ inputs.revision }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Open pull request number
+        type: string
+        required: true
+      revision:
+        description: Exact 40-character PR head SHA
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: edging-hub-stage
+  cancel-in-progress: false
+
+jobs:
+  select:
+    name: Verify the approved PR
+    if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      pr: ${{ steps.validate.outputs.pr }}
+      revision: ${{ steps.validate.outputs.revision }}
+    steps:
+      - name: Confirm open PR and exact head
+        id: validate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          REVISION: ${{ inputs.revision }}
+        run: |
+          set -euo pipefail
+          [[ "$PR" =~ ^[1-9][0-9]{0,8}$ ]]
+          [[ "$REVISION" =~ ^[a-f0-9]{40}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" | python -c '
+          import json, os, sys
+          pull = json.load(sys.stdin)
+          expected = (int(os.environ["PR"]), "open", "main", os.environ["GITHUB_REPOSITORY"], os.environ["REVISION"])
+          actual = (pull["number"], pull["state"], pull["base"]["ref"], pull["base"]["repo"]["full_name"], pull["head"]["sha"])
+          if actual != expected:
+              sys.exit("The given SHA is not the head of this open pull request.")
+          '
+          printf 'pr=%s\nrevision=%s\n' "$PR" "$REVISION" >> "$GITHUB_OUTPUT"
+
+  checks:
+    name: Check the approved PR
+    needs: [select]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.select.outputs.revision }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: Run preview checks
+        env:
+          REVISION: ${{ needs.select.outputs.revision }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          python -m pip install ".[test,lint]"
+          python -m pytest -q
+          python -m ruff check edging_hub tests deploy
+          npm install --global pnpm@11.25.0
+          pnpm install --frozen-lockfile
+          pnpm run lint
+          pnpm run test:audio-browser
+
+  package:
+    name: Seal the approved preview
+    needs: [select, checks]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.select.outputs.revision }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Build wheels in an isolated container
+        env:
+          REVISION: ${{ needs.select.outputs.revision }}
+        run: |
+          set -euo pipefail
+          test "$(git -C candidate rev-parse HEAD)" = "$REVISION"
+          mkdir -p dist/preview/install-inputs
+          docker run --rm --cap-drop ALL --security-opt no-new-privileges --read-only \
+            --tmpfs /tmp:rw,nosuid,nodev,size=512m --pids-limit 128 --memory 1g \
+            --user "$(id -u):$(id -g)" --env HOME=/tmp \
+            --mount "type=bind,src=$PWD/candidate,dst=/source,readonly" \
+            --mount "type=bind,src=$PWD/dist/preview/install-inputs,dst=/wheels" \
+            docker.io/library/python:3.12.16-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 \
+            sh -eu -c 'cp -a /source /tmp/code && python -m pip wheel --no-cache-dir /tmp/code --wheel-dir /wheels'
+      - name: Seal staging metadata
+        env:
+          PR: ${{ needs.select.outputs.pr }}
+          REVISION: ${{ needs.select.outputs.revision }}
+        run: |
+          set -euo pipefail
+          python -c 'import json, os; from pathlib import Path; Path("dist/preview/preview.json").write_text(json.dumps({"pr": int(os.environ["PR"]), "revision": os.environ["REVISION"]}) + "\n")'
+          python control/deploy/pull-cd/bundle.py dist/preview "$REVISION"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: preview-pr-${{ needs.select.outputs.pr }}-${{ needs.select.outputs.revision }}
+          path: dist/preview
+          if-no-files-found: error
+          retention-days: 7
