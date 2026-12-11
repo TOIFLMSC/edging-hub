@@ -1,0 +1,17 @@
+[Unit]
+Description=Edging Hub isolated staging release
+After=docker.service network-online.target
+Requires=docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=15min
+UMask=0077
+StateDirectory=edging-hub-preview
+StateDirectoryMode=0700
+LoadCredential=github-token:/etc/edging-hub-preview/github-token
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+ExecStart=/usr/bin/python3 -B /usr/local/lib/edging-hub-preview/preview.py
