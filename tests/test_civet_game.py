@@ -8,6 +8,7 @@ from fastapi import HTTPException
 from handy_fixture import MockHandy
 from edging_hub.civet.capture import CivetCapture
 from edging_hub.civet.detectors import Parameters
+from edging_hub.civet.refill import Refill
 from edging_hub.civet.transport import SimulatedTransport
 from edging_hub.handy_cloud import CloudHandy
 from edging_hub.live import Command, LiveGame
@@ -209,7 +210,8 @@ def test_disconnected_civet_does_not_replace_the_regular_timer_and_scale_follows
 
 
 @pytest.mark.parametrize('with_handy', [False, True])
-def test_refill_freezes_game_and_ignores_pump_packets(tmp_path, monkeypatch, with_handy):
+@pytest.mark.parametrize('stale_during_resume', [False, True])
+def test_refill_freezes_game_and_ignores_pump_packets(tmp_path, monkeypatch, with_handy, stale_during_resume):
     async def scenario():
         clock = [perf_counter()]
         def elapsed_clock():
@@ -263,6 +265,9 @@ def test_refill_freezes_game_and_ignores_pump_packets(tmp_path, monkeypatch, wit
         sample(.3, 83)
         assert live.refill_status() == 'pump' and live.state['elapsed'] == frozen
         live.command(done)
+        assert live.refill_status() == 'pump'
+        done = done.model_copy(update={'command_id':'done-retry'})
+        live.command(done)
         sample(1, 15)
         sample(4)
         sample(1, 12)
@@ -274,6 +279,26 @@ def test_refill_freezes_game_and_ignores_pump_packets(tmp_path, monkeypatch, wit
         sample(1, 30)
         assert live.refill_status() == 'pump'
         live.command(done)
+        assert live.refill_status() == 'pump'
+        done = done.model_copy(update={'command_id':'done-after-drop'})
+        live.command(done)
+        if stale_during_resume:
+            def delay_resume(**notice):
+                if notice['action'] == 'resume':
+                    clock[0] += .55
+                capture.transition(**notice)
+            live.game.on_transition = delay_resume
+            sample(1, 21)
+            if with_handy:
+                live.command(resume)
+            assert live.state['phase'] == 'paused' and not live.meter.frame(elapsed_clock())['moving']
+            assert live.refill_status() == 'lost'
+            if output:
+                assert output.position is None
+            live.game.on_transition = capture.transition
+            sample(1, 12)
+            live.command(done.model_copy(update={'command_id':'done-after-stale-resume'}))
+            resume = resume.model_copy(update={'command_id':'resume-after-reconnect'})
         sample(1, 21)
         if with_handy:
             assert live.refill_status() == 'ready' and live.state['phase'] == 'paused'
@@ -303,3 +328,27 @@ def test_unconfirmed_handy_stop_takes_priority_over_civet_link_loss(tmp_path, mo
     assert live.refill_status() == 'handy_unconfirmed'
     cloud.unconfirmed = False
     assert live.refill_status() == 'lost'
+
+
+@pytest.mark.parametrize('phase', ['full_cooldown', 'ruin_recovery'])
+def test_refill_monitors_cooldown_and_rejects_batched_outliers(phase):
+    refill = Refill()
+
+    def packet(ns, pressure):
+        refill.update(dict(received_ns=ns, generation=1, quality='fresh', pressure_kpa=pressure), phase)
+
+    for index in range(52):
+        packet(index * 100_000_000, 2 if index < 21 else .3)
+    assert refill.state == 'pump'
+    refill.confirmed('owner')
+    for index in range(52, 73):
+        packet(index * 100_000_000, 1)
+    assert refill.state == 'ready'
+    packet(7_205_000_000, .1)
+    assert refill.state == 'settling' and not refill.settle
+    for index in range(73, 94):
+        packet(index * 100_000_000, 1)
+    assert refill.state == 'ready' and refill.finish() == 1
+    for index in range(94, 125):
+        packet(index * 100_000_000, .3)
+    assert refill.state == 'pump'

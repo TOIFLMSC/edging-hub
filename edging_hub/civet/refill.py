@@ -11,7 +11,8 @@ STABLE_SPAN_KPA = .20
 LOW_TIME = 3 * SECOND
 SETTLE_TIME = 2 * SECOND
 SETTLE_TIMEOUT = 8 * SECOND
-MONITORED = {"warmup", "play", "countdown", "edge_ready", "edge_hold", "ruin_active", "full_active"}
+MONITORED = {"warmup", "play", "countdown", "edge_ready", "edge_hold",
+             "ruin_active", "ruin_recovery", "full_active", "full_cooldown"}
 
 
 class Refill:
@@ -48,10 +49,19 @@ class Refill:
         old = self.last
         if old is not None and (event["generation"] != old[0] or now - old[1] >= STALE_NS):
             self.discontinuity()
+        pressure = event["pressure_kpa"]
         if self.last is not None and now - self.last[1] < SECOND / 40:
+            # Batched notifications cannot add time, but their outliers still invalidate it.
+            if self.state in {"settling", "ready"} and (pressure < RESTORED_KPA or any(
+                    abs(pressure - value) > STABLE_SPAN_KPA for _, value in self.settle)):
+                self.settle.clear()
+                self.state = "settling"
+            if pressure > LOW_KPA:
+                self.low_since = None
+            if pressure < RESTORED_KPA:
+                self.working_since = None
             return False
         self.last = event["generation"], now
-        pressure = event["pressure_kpa"]
         if self.state in {"settling", "ready"}:
             if self.settle_since is None:
                 self.settle_since = now
@@ -94,5 +104,8 @@ class Refill:
 
     def finish(self):
         baseline = median(value for _, value in self.settle)
-        self.__init__()
+        self.state = self.low_since = self.working_since = None
+        self.continue_owner = self.pause_owner = self.settle_since = None
+        self.working = True
+        self.settle.clear()
         return baseline
