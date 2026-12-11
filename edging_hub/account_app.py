@@ -12,15 +12,14 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, StringConstraints
-from starlette.datastructures import Headers
-from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import HTTPConnection
 
 from .account_handy import AccountHandy
 from .accounts import Account, Accounts, SESSION_SECONDS
-from .app import LocalWebSocketOrigin, WebFiles, create_app
+from .app import WebFiles, create_app
 from .handy_cloud import CloudHandy
 from .store import Store
+from .web_origin import WebOrigin, public_https_origin
 
 
 COOKIE = "edging_hub_session"
@@ -113,13 +112,15 @@ class Attempts:
             return await asyncio.to_thread(operation, *args)
 
 
-def create_account_app(accounts: Accounts, *, installation_key=None, cloud_factory=CloudHandy, profile_factory=None):
+def create_account_app(accounts: Accounts, *, installation_key=None, cloud_factory=CloudHandy, profile_factory=None,
+                       public_origin=None):
+    public_origin = public_https_origin(public_origin)
     if profile_factory is None:
         installation = AccountHandy(accounts, installation_key)
 
         def profile_factory(account, path):
             return create_app(path, deployment_root=accounts.directory, handy_cloud=cloud_factory(),
-                              handy_keys=installation.for_account(account.id))
+                              handy_keys=installation.for_account(account.id), public_origin=public_origin)
 
     runtimes = Runtimes(accounts, profile_factory)
     files = WebFiles(directory=Path(__file__).with_name("web"), html=True)
@@ -160,13 +161,13 @@ def create_account_app(accounts: Accounts, *, installation_key=None, cloud_facto
             yield
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
-    app.add_middleware(LocalWebSocketOrigin)
+    app.add_middleware(WebOrigin, public_origin=public_origin)
 
     @app.middleware("http")
     async def guard(request, call_next):
         if request.method not in {"GET", "HEAD"}:
-            if request.headers.get("origin") != str(request.base_url).rstrip("/"):
+            origin = WebOrigin.origin(request.scope, public_origin)
+            if origin is None or request.headers.get("origin") != origin:
                 return JSONResponse({"detail": "Недопустимый источник команды"}, 403)
             if request.headers.get("content-type", "").split(";", 1)[0] != "application/json":
                 return JSONResponse({"detail": "Требуется JSON"}, 415)
@@ -255,11 +256,9 @@ def create_account_app(accounts: Accounts, *, installation_key=None, cloud_facto
         if scope["type"] == "http" and not path.startswith("/api/"):
             await files(scope, receive, send)
             return
-        if scope["type"] == "websocket":
-            headers = Headers(scope=scope)
-            if path != "/api/live/ws" or headers.get("origin") != "http://" + headers.get("host", ""):
-                await send({"type": "websocket.close", "code": 1008})
-                return
+        if scope["type"] == "websocket" and path != "/api/live/ws":
+            await send({"type": "websocket.close", "code": 1008})
+            return
         request = HTTPConnection(scope)
         user = identity(request)
         protocol = ACCOUNT_PROTOCOL + user.username if user else None

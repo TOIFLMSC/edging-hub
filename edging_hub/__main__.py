@@ -29,6 +29,7 @@ def main():
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--data-dir", type=Path, default=Path(os.getenv("LOCALAPPDATA") or Path.home()) / "EdgingHub")
     parser.add_argument("--handy-credential-file", type=Path)
+    parser.add_argument("--public-origin", default=os.environ.get("EDGING_HUB_PUBLIC_ORIGIN"))
     maintenance = parser.add_mutually_exclusive_group()
     maintenance.add_argument("--prepare-accounts", action="store_true")
     maintenance.add_argument("--reset-admin-password", action="store_true")
@@ -56,10 +57,11 @@ def main():
 
     accounts = (Accounts(args.data_dir) if os.getenv("PULL_CD_REVISION") is not None
                 else Accounts.prepare(args.data_dir))
-    app = create_account_app(accounts, installation_key=read_handy_credential(args.handy_credential_file))
+    app = create_account_app(accounts, installation_key=read_handy_credential(args.handy_credential_file),
+                             public_origin=args.public_origin)
     if not args.no_browser:
         threading.Thread(target=open_when_ready, daemon=True).start()
-    uvicorn.run(app, host="127.0.0.1", port=args.port)
+    uvicorn.run(app, host="127.0.0.1", port=args.port, forwarded_allow_ips="127.0.0.1")
 
 
 if __name__ == "__main__":
