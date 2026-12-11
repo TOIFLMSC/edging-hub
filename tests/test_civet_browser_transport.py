@@ -1,15 +1,20 @@
+import asyncio
 from time import monotonic, sleep
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from edging_hub.account_app import ACCOUNT_PROTOCOL, COOKIE, create_account_app
 from edging_hub.accounts import Accounts
 from edging_hub.app import create_app
-from edging_hub.civet.browser import BrowserTransport
-from edging_hub.civet.protocol import reporting_command
-from edging_hub.live import GAME_UI_PROTOCOL
+from edging_hub.civet.browser import BrowserConnection, BrowserHello, BrowserTransport
+from edging_hub.civet.capture import CivetCapture
+from edging_hub.civet.protocol import RESET_BASELINE, reporting_command
+from edging_hub.civet.stream import Sample
+from edging_hub.handy_cloud import CloudHandy
+from edging_hub.live import Command, GAME_UI_PROTOCOL, LiveGame
 from edging_hub.presets import Preset
 from edging_hub.store import Store
 from tests.handy_fixture import MockHandy
@@ -31,7 +36,9 @@ def handshake(socket, ticket):
     assert writing["type"] == "write"
     assert bytes(writing["data"]) == reporting_command(True)
     socket.send_json({"id":writing["id"], "ok":True})
-    assert socket.receive_json()["type"] == "ready"
+    ready = socket.receive_json()
+    assert ready["type"] == "ready"
+    return ready["link_id"]
 
 
 def feed(socket):
@@ -79,7 +86,7 @@ def test_browser_civet_game_loses_handy_and_does_not_restart_on_recovery(tmp_pat
     with TestClient(app, base_url=ORIGIN) as client, client.websocket_connect(LIVE, headers=HEADERS) as live:
         ticket = live.receive_json()["ticket"]
         with client.websocket_connect(CIVET, headers=HEADERS) as peer:
-            handshake(peer, ticket)
+            expected_link = handshake(peer, ticket)
             feed(peer)
             data = client.get("/api/civet").json()
             assert data["source"] == "web-bluetooth" and data["sample"]["pressure_kpa"] == 7.9
@@ -94,7 +101,7 @@ def test_browser_civet_game_loses_handy_and_does_not_restart_on_recovery(tmp_pat
                 assert wrong_tab.status_code == 409
             started = client.post("/api/live", headers=HEADERS, json=dict(
                 ticket=ticket, action="play", command_id="play", preset=preset["id"],
-                ui_protocol=GAME_UI_PROTOCOL, handy=True))
+                ui_protocol=GAME_UI_PROTOCOL, handy=True, civet_browser_link=expected_link))
             started.raise_for_status()
             feed(peer)
             assert output.moves and output.position is not None
@@ -103,11 +110,60 @@ def test_browser_civet_game_loses_handy_and_does_not_restart_on_recovery(tmp_pat
                 feed(peer)
                 assert app.state.live.state["phase"] == "paused"
                 assert not app.state.live.handy.armed and output.position is None
-        until(lambda: output.stops > 0)
-        assert app.state.live.state["phase"] == "paused"
+        until(lambda: output.stops > 0 and transport.peer is None and app.state.live.state["phase"] == "paused")
+        with client.websocket_connect(CIVET, headers=HEADERS) as wrong:
+            wrong.send_json({"ticket":ticket, "device":"different-civet"})
+            assert wrong.receive_json()["type"] == "error"
         with client.websocket_connect(CIVET, headers=HEADERS) as replacement:
             handshake(replacement, ticket)
             feed(replacement)
             assert app.state.live.state["phase"] == "paused"
             assert not app.state.live.handy.armed and output.position is None
             assert app.state.live.view(ticket)["civet_handy_lost"]
+
+
+def test_previous_resume_cannot_use_recovered_civet_generation(tmp_path):
+    store = Store(tmp_path / "hub.sqlite3")
+    preset = store.save(Preset(name="Civet fixture", warmup_enabled=False))
+    transport = BrowserTransport()
+    capture = CivetCapture(tmp_path / "civet.sqlite3", transport)
+    cloud = CloudHandy()
+    cloud.client = object()
+    cloud.connection_id = "fixture-cloud"
+    live = LiveGame(store, handy_cloud=cloud, civet=capture)
+    ticket = live.connect()
+    live.command(Command(ticket=ticket, action="play", command_id="play", preset=preset["id"]))
+    live.apply("pause", "pause")
+    live.handy_session = True
+    live.civet_handy_lost = True
+    peer = transport.peer = BrowserConnection(None, BrowserHello(ticket=ticket, device="fixture-civet"))
+    capture.stream.state = "streaming"
+    capture.stream.sample = Sample(capture.stream.clock(), 1, 1, 7.9, "fresh")
+    attempt = live.begin_handy_reconnect(ticket, live.game.id, live.handy_reconnect_version)
+    attempt.connection_id = cloud.connection_id
+    expected = peer.binding(capture.stream.gaps)
+    capture.stream.gaps += 1
+    capture.stream.sample = Sample(capture.stream.clock(), 2, 2, 7.9, "fresh")
+    with pytest.raises(HTTPException, match="Поток Civet изменился"):
+        live.command(Command(ticket=ticket, game=live.game.id, action="resume", command_id="old-resume",
+                             handy=True, handy_stroke=cloud.stroke, handy_connection=cloud.connection_id,
+                             civet_browser_link=expected))
+    assert live.state["phase"] == "paused" and not cloud.armed
+    live.tick()
+    assert live.handy_reconnect is None
+
+
+def test_unanswered_gatt_write_drops_the_sensor_link():
+    class Socket:
+        async def send_json(self, payload):
+            assert payload["type"] == "write"
+
+    async def scenario():
+        peer = BrowserConnection(Socket(), BrowserHello(ticket="test-ticket", device="fixture-civet"))
+        closed = []
+        peer.on_disconnect = lambda: closed.append(True)
+        with pytest.raises(TimeoutError):
+            await peer.write(RESET_BASELINE)
+        assert peer.closed and closed == [True]
+
+    asyncio.run(scenario())

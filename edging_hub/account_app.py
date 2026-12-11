@@ -270,7 +270,7 @@ def create_account_app(accounts: Accounts, *, installation_key=None, cloud_facto
             else:
                 await JSONResponse({"detail": "Выполните вход"}, 401)(scope, receive, send)
             return
-        if path == "/api/civet/ws" and not user.owner:
+        if scope["type"] == "websocket" and path == "/api/civet/ws" and not user.owner:
             await send({"type": "websocket.close", "code": 1008})
             return
         profile = await runtimes.get(user)

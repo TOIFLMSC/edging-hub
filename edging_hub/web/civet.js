@@ -106,7 +106,7 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account) 
     scan.hidden=connected && !(browserMode && data.state==='stale');
     text(scan,browserMode ? data.state==='stale'?'Переподключить Civet':'Подключить Civet по Bluetooth' : 'Найти Civet');
     select.hidden=connect.hidden=browserMode || connected || select.options.length<2;
-    disconnect.hidden=!connected;
+    disconnect.hidden=!connected && !(browserMode && bluetooth.expectedLink);
     renderGraph(fresh ? data.samples : []);
     if (timely) expiry=setTimeout(()=>staleReading(data),Math.max(0,500-age));
     else if (connected && age!==null && age>=500) staleReading(data);
@@ -175,7 +175,11 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account) 
     render(data,{requestedAt});
     text(error,data.error ?? '');
   });
-  disconnect.onclick=()=>act(async()=>render(await api('civet/disconnect','POST',auth())));
+  disconnect.onclick=()=>act(async()=>{
+    const result=await api('civet/disconnect','POST',auth());
+    if (browserMode) bluetooth.close();
+    render(result);
+  });
   recording.onchange=()=>act(async()=>{
     render(await api('civet/recording','PUT',{...auth(),enabled:recording.checked}));
   });
@@ -184,11 +188,13 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account) 
     panel,
     show,
     startOptions:()=>({civet_mode:available && service.checked ? 'service' : 'battle',
-      civet_blind:blind.checked,civet_use:available && !service.checked?use.value:'record'}),
+      civet_blind:blind.checked,civet_use:available && !service.checked?use.value:'record',
+      ...(browserMode && bluetooth.expectedLink ? {civet_browser_link:bluetooth.expectedLink} : {})}),
     reconnect:()=>browserMode ? bluetooth.connect({reuse:true}) : api('civet/refill/reconnect','POST',auth()),
     close:()=>bluetooth.close(),
-    update(visible, playing, browser=false) {
+    update(visible, playing, browser=false, binding=null) {
       browserMode=browser;
+      bluetooth.updateBinding(binding);
       available=visible;
       button.hidden=!visible;
       if (!visible && !panel.hidden) show(false);

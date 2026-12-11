@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import suppress
 from hashlib import sha256
+from secrets import token_urlsafe
 
 from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -29,6 +30,7 @@ class BrowserConnection:
     def __init__(self, socket, hello):
         self.socket = socket
         self.ticket = hello.ticket
+        self.link_id = token_urlsafe(16)
         fingerprint = sha256(("edging-hub-civet-browser:" + hello.device).encode()).hexdigest()
         self.device = Device(fingerprint, "Civet · Bluetooth браузера", fingerprint)
         self.closed = False
@@ -37,6 +39,9 @@ class BrowserConnection:
         self.pending = None
         self.sequence = 0
         self.charge = None
+
+    def binding(self, gaps):
+        return f"{self.link_id}:{gaps}"
 
     async def request(self, kind, **fields):
         if self.closed or self.pending is not None:
@@ -51,6 +56,9 @@ class BrowserConnection:
             if answer is None or not answer.ok:
                 raise ConnectionError("Civet Bluetooth command was not confirmed")
             return answer
+        except (ConnectionError, TimeoutError, WebSocketDisconnect, RuntimeError, asyncio.CancelledError):
+            self.drop()
+            raise
         finally:
             self.pending = None
 
@@ -132,19 +140,24 @@ class BrowserTransport:
         await ws.accept(subprotocol=ws.scope.get("account_protocol"))
         peer = setup = None
         try:
-            text = await asyncio.wait_for(ws.receive_text(), 5)
+            opening = await asyncio.wait_for(ws.receive(), 5)
+            text = opening.get("text") or ""
             if not 1 <= len(text) <= 512:
                 return
             hello = BrowserHello.model_validate_json(text)
             if self.peer is not None or not allowed(hello.ticket):
                 return
-            peer = self.peer = BrowserConnection(ws, hello)
+            candidate = BrowserConnection(ws, hello)
+            if live.active() and live.civet_handy_device not in {None, candidate.device.fingerprint}:
+                await ws.send_json({"type":"error","message":"Для другого Civet начните новую сессию"})
+                return
+            peer = self.peer = candidate
 
             async def setup_stream():
                 await capture.stream.scan()
                 await capture.stream.connect(peer.device.id)
                 if allowed(peer.ticket) and not peer.closed and capture.stream.state in {"waiting", "streaming"}:
-                    await ws.send_json({"type":"ready"})
+                    await ws.send_json({"type":"ready","link_id":peer.binding(capture.stream.gaps)})
                     return True
                 if not peer.closed:
                     await ws.send_json({"type":"error","message":capture.stream.error})

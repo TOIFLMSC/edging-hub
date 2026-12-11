@@ -7,7 +7,7 @@ from edging_hub.app import create_app
 from edging_hub.civet.recordings import decode_recording
 from edging_hub.civet.transport import SimulatedTransport
 from edging_hub.live import GAME_UI_PROTOCOL
-from edging_hub.presets import SettingsInput
+from edging_hub.presets import Settings, SettingsInput
 from edging_hub.store import Store
 
 
@@ -72,10 +72,19 @@ def test_live_service_recording_stops_only_for_owner_and_survives_restart(tmp_pa
 
 def test_saving_audio_without_civet_keeps_settings_compatible_with_older_builds(tmp_path):
     store = Store(tmp_path / 'hub.sqlite3')
+    store.settings(Settings(civet_recording=False))
     store.settings(SettingsInput(metronome_volume=40))
+    assert not Store(store.path).settings().civet_recording
     with closing(store.connect()) as db:
         settings = json.loads(db.execute('SELECT data FROM settings WHERE id=1').fetchone()[0])
     assert settings['metronome_volume'] == 40
+    assert 'civet_recording' not in settings
+    with closing(store.connect()) as db, db:
+        db.execute('DELETE FROM civet_preferences')
+        db.execute("UPDATE settings SET data=json_set(data, '$.civet_recording', json('false')) WHERE id=1")
+    assert not Store(store.path).settings().civet_recording
+    with closing(store.connect()) as db:
+        settings = json.loads(db.execute('SELECT data FROM settings WHERE id=1').fetchone()[0])
     assert 'civet_recording' not in settings
 
 

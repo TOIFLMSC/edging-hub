@@ -414,10 +414,11 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
     if (serverClock.lastProbe && serverClock.noticeDelay(performance.now())===null) throw Error(handyClockError);
     if (document.visibilityState!=='visible') throw Error('Вернитесь во вкладку игры, чтобы запустить Handy');
   }
-  async function command(action, startingAudio, inputAt=null) {
+  async function command(action, startingAudio, inputAt=null, civetOptions=null) {
     if (busy || disposed || !ticket) return false;
     if (action==='resume' && (handy.reconnectPending() || frame?.handy_reconnect_pending)) return false;
     const inputClock=inputAt===null ? null : serverClock.inputEstimate(inputAt);
+    const resumeCivet=action==='resume' ? civet.startOptions().civet_browser_link : undefined;
     busy=true;
     finishButton.disabled=true;
     const rearmingHandy=action==='resume' && (frame?.handy_resume_ready || handy.preparedToResume());
@@ -433,12 +434,15 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
         if (disposed) return false;
       }
       if (action==='play') {
-        fields={preset:preset.id,...await handy.startOptions(),...civet.startOptions()};
+        fields={preset:preset.id,...await handy.startOptions(),...(civetOptions ?? civet.startOptions())};
         if (fields.handy) await requireHandyAudio(startingAudio);
       }
       if (resumingHandy) {
         fields=handy.confirmedOptions();
-        if (rearmingHandy) fields.handy=true;
+        if (rearmingHandy) {
+          fields.handy=true;
+          if (resumeCivet) fields.civet_browser_link=resumeCivet;
+        }
         await requireHandyAudio(startingAudio);
       }
       if (disposed) return false;
@@ -466,7 +470,9 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
   async function startGame() {
     if (startup || busy || !ticket || state) return;
     const startingAudio=sound.arm();
-    if (!preset.media.sources.length || !preset.media.formats.length) return command('play',startingAudio);
+    const civetOptions=civet.startOptions();
+    if (!preset.media.sources.length || !preset.media.formats.length)
+      return command('play',startingAudio,null,civetOptions);
     const controller=new AbortController();
     startup=controller;
     primary.disabled=true;
@@ -485,7 +491,7 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
       primary.disabled=!ticket;
       preparing.hidden=true;
     }
-    if (!disposed && !state) await command('play',startingAudio);
+    if (!disposed && !state) await command('play',startingAudio,null,civetOptions);
   }
   async function saveAudioLevel(field,value) {
     const sequence=nextAudioSequence();
@@ -667,7 +673,8 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
     const phase=state?.phase;
     handyButton.hidden=!ticket || !(data.control || (!state && data.available));
     if (handyButton.hidden && !handy.form.hidden) showHandy(false);
-    civet.update(Boolean(data.civet_available && !handyButton.hidden && !data.civet_blind),Boolean(state),data.civet_browser);
+    civet.update(Boolean(data.civet_available && !handyButton.hidden && !data.civet_blind),Boolean(state),
+      data.civet_browser,data.civet_browser_link);
     serviceMarks.hidden=!data.civet_markers;
     const civetSample=data.civet_motion?.sample;
     const age=civetSample ? serverClock.frameAge(civetSample.received_ns/1e9,performance.now()) : null;

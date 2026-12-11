@@ -15,7 +15,7 @@ async function readBattery(gatt) {
 }
 
 export function civetBluetooth(account,getTicket) {
-  let selected=null, link=null, generation=0;
+  let selected=null, link=null, expectedLink=null, generation=0;
 
   function disconnect(current,message) {
     if (!current || link!==current) return;
@@ -29,8 +29,13 @@ export function civetBluetooth(account,getTicket) {
   }
 
   return {
+    get expectedLink() {return expectedLink;},
+    updateBinding(value) {
+      if (value && expectedLink && value.split(':')[0]===expectedLink.split(':')[0]) expectedLink=value;
+    },
     close() {
       generation++;
+      expectedLink=null;
       disconnect(link);
     },
     async connect({reuse=false}={}) {
@@ -89,6 +94,7 @@ export function civetBluetooth(account,getTicket) {
           if (!live()) return;
           const frame=JSON.parse(event.data);
           if (frame.type==='ready') {
+            expectedLink=frame.link_id;
             clearTimeout(current.timeout);
             resolve();
           } else if (frame.type==='error') {

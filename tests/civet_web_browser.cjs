@@ -107,6 +107,25 @@ async function run() {
     assert.equal(profileBody.source,'web-bluetooth');
     await button('Handy').click();
     await page.getByRole('checkbox',{name:'Включить Handy в этой сессии'}).check();
+    const delayedPlay=async route=>{
+      if (route.request().method()==='POST' && route.request().postDataJSON().action==='play') {
+        assert.ok(route.request().postDataJSON().civet_browser_link);
+        await page.evaluate(()=>globalThis.civetBluetoothFixture.drop());
+        await until(async()=>(await (await page.request.get(url+'/api/civet')).json()).state==='disconnected');
+      }
+      await route.continue();
+    };
+    await page.route('**/api/live',delayedPlay);
+    const [rejected]=await Promise.all([
+      page.waitForResponse(response=>response.url().endsWith('/api/live') && response.request().method()==='POST'),
+      button('Начать сессию').click(),
+    ]);
+    assert.equal(rejected.status(),409);
+    assert.equal((await (await page.request.get(url+'/fixture/handy')).json()).position,null);
+    await page.unroute('**/api/live',delayedPlay);
+    await button('Civet').click();
+    await button('Подключить Civet по Bluetooth').click();
+    await page.getByText('Поток активен',{exact:true}).waitFor();
     await button('Начать сессию').click();
     await until(async()=>(await (await page.request.get(url+'/fixture/handy')).json()).position!==null);
     await page.evaluate(()=>globalThis.civetBluetoothFixture.drop());
