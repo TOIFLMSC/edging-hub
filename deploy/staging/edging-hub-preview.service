@@ -1,15 +1,14 @@
 [Unit]
 Description=Edging Hub isolated staging release
-After=docker.service network-online.target
-Requires=docker.service
+After=docker.service network-online.target var-lib-edging_preview.mount
+Requires=docker.service var-lib-edging_preview.mount
 Wants=network-online.target
+ConditionPathIsMountPoint=/var/lib/edging_preview
 
 [Service]
 Type=oneshot
 TimeoutStartSec=15min
 UMask=0077
-StateDirectory=edging-hub-preview
-StateDirectoryMode=0700
 LoadCredential=github-token:/etc/edging-hub-preview/github-token
 ProtectHome=true
 PrivateTmp=true

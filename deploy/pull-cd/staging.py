@@ -11,6 +11,7 @@ from pull_release import GitHub, unpack
 
 WORKFLOW = "staging.yml"
 ARTIFACT = re.compile(r"preview-pr-([1-9][0-9]{0,8})-([a-f0-9]{40})")
+RUN_TITLE = re.compile(r"Stage PR #([1-9][0-9]{0,8}) @ ([a-f0-9]{40})")
 SHA = re.compile(r"[a-f0-9]{40}")
 DIGEST = re.compile(r"sha256:[a-f0-9]{64}")
 
@@ -63,6 +64,9 @@ class StagingFeed(GitHub):
         if artifact["expired"] or not DIGEST.fullmatch(artifact.get("digest") or ""):
             raise ValueError("staging artifact digest is unavailable")
         preview = Preview.from_name(artifact["name"])
+        selection = RUN_TITLE.fullmatch(run.get("display_title") or "")
+        if selection is None or preview != Preview(int(selection[1]), selection[2]):
+            raise ValueError("the artifact does not match the owner-selected PR and revision")
         self.check_current(preview)
         return preview, artifact
 

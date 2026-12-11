@@ -22,7 +22,7 @@ def feed(monkeypatch):
         def __init__(self):
             super().__init__(REPO, None)
             self.run = {
-                "id": RUN, "path": ".github/workflows/staging.yml", "head_sha": WORKFLOW_REVISION,
+                "id": RUN, "display_title": f"Stage PR #42 @ {REVISION}", "path": ".github/workflows/staging.yml", "head_sha": WORKFLOW_REVISION,
                 "head_branch": "main", "event": "workflow_dispatch", "status": "completed", "conclusion": "success",
                 "head_repository": {"full_name": REPO},
                 "actor": {"login": "owner"}, "triggering_actor": {"login": "owner"},
@@ -59,6 +59,8 @@ def test_selects_verified_head_from_owner_dispatch(feed):
     ("run", "head_repository", {"full_name": "fork/edging-hub"}),
     ("run", "actor", {"login": "outside-user"}),
     ("run", "triggering_actor", {"login": "outside-user"}),
+    ("run", "display_title", f"Stage PR #41 @ {REVISION}"),
+    ("run", "display_title", "Stage PR #42 @ " + "4" * 40),
     ("pr", "state", "closed"),
     ("pr", "head", {"sha": "4" * 40}),
     ("pr", "base", {"ref": "other", "repo": {"full_name": REPO}}),

@@ -7,18 +7,22 @@ import shutil
 import stat
 import subprocess
 from tempfile import TemporaryDirectory
+import zipfile
 
 
 NETWORK = "edging-hub-preview"
 BRIDGE = "eh-preview"
 SUBNET = "172.30.250.0/28"
 GATEWAY = "172.30.250.1"
+PREVIEW_ADDRESS = "172.30.250.2"
 UID = 10000
-STAGE_LIMIT = 4 * 1024**3
+STAGE_LIMIT = 2 * 1024**3
+WHEEL_LIMIT = 256 * 1024**2
+BUILDER = "edging-hub-preview-builder"
 CONTROL = Path(__file__).resolve().parent
 
 
-def run_arguments(image, profile, lock, *, name, revision, port=None, public_origin=None,
+def run_arguments(image, profile, lock, *, name, revision, live=False, public_origin=None,
                   migration=False):
     command = [
         "docker", "run", "--name", name, "--user", f"{UID}:{UID}",
@@ -28,12 +32,12 @@ def run_arguments(image, profile, lock, *, name, revision, port=None, public_ori
         "--log-driver", "local", "--log-opt", "max-size=5m", "--log-opt", "max-file=2",
         "--mount", f"type=bind,src={profile},dst=/data",
         "--env", f"PULL_CD_REVISION={revision}",
-        "--network", NETWORK if port is not None else "none",
+        "--network", NETWORK if live else "none",
     ]
     if lock is not None:
         command += ["--mount", f"type=bind,src={lock},dst=/data/.game-start.lock"]
-    if port is not None:
-        command += ["--publish", f"127.0.0.1:{port}:8764", "--restart", "unless-stopped"]
+    if live:
+        command += ["--ip", PREVIEW_ADDRESS]
     if migration:
         return command + ["--rm", "--entrypoint", "/opt/preview/runtime/bin/python", image,
                           "/opt/preview/adapter.py", "migrate", "/opt/preview", "/data"]
@@ -73,20 +77,55 @@ def own_profile(path):
 
 def build_image(payload, image, base_image, adapter):
     # The build context consists only of the trusted recipe and sealed wheels.
-    with TemporaryDirectory(prefix="image-", dir=payload.parent) as temp:
-        context = Path(temp)
-        shutil.copyfile(CONTROL / "Containerfile", context / "Containerfile")
-        shutil.copyfile(adapter, context / "adapter.py")
-        shutil.copytree(payload / "install-inputs", context / "install-inputs")
-        subprocess.run(["docker", "build", "--tag", image, "--file", str(context / "Containerfile"),
-                        "--build-arg", f"PYTHON_IMAGE={base_image}", str(context)], check=True)
+    wheels = list((payload / "install-inputs").iterdir())
+    if not wheels or any(not p.is_file() or p.suffix != ".whl" for p in wheels):
+        raise ValueError("the staging installer must contain only wheel files")
+    expanded = 0
+    file_count = 0
+    for wheel in wheels:
+        with zipfile.ZipFile(wheel) as archive:
+            entries = archive.infolist()
+            expanded += sum(entry.file_size for entry in entries)
+            file_count += len(entries)
+            if expanded > WHEEL_LIMIT or file_count > 20000:
+                raise ValueError("unpacked staging wheels exceed the build limit")
+    clear_builder()
+    subprocess.run(["docker", "buildx", "create", "--name", BUILDER, "--driver", "docker-container",
+                    "--driver-opt", "memory=1g,cpu-quota=150000"], check=True, timeout=30)
+    try:
+        with TemporaryDirectory(prefix="image-", dir=payload.parent) as temp:
+            context = Path(temp)
+            shutil.copyfile(CONTROL / "Containerfile", context / "Containerfile")
+            shutil.copyfile(adapter, context / "adapter.py")
+            shutil.copytree(payload / "install-inputs", context / "install-inputs")
+            subprocess.run(["docker", "buildx", "build", "--builder", BUILDER, "--load",
+                            "--tag", image, "--file", str(context / "Containerfile"),
+                            "--build-arg", f"PYTHON_IMAGE={base_image}", str(context)], check=True, timeout=360)
+    finally:
+        clear_builder()
+
+
+def clear_builder():
+    previous = subprocess.run(["docker", "buildx", "inspect", BUILDER], capture_output=True, timeout=15)
+    if previous.returncode == 0:
+        subprocess.run(["docker", "buildx", "rm", "--force", BUILDER], check=True, timeout=30)
 
 
 def migrate_profile(image, profile):
     # Migration imports code from the PR and therefore has the same mounts and restrictions as the preview.
-    command = run_arguments(image, profile, None, name="edging-hub-preview-migration",
-                            revision="", migration=True)
-    subprocess.run(command, check=True)
+    name = "edging-hub-preview-migration"
+    command = run_arguments(image, profile, None, name=name, revision="", migration=True)
+    clear_container(name)
+    try:
+        subprocess.run(command, check=True, timeout=90)
+    finally:
+        clear_container(name)
+
+
+def clear_container(name):
+    result = subprocess.run(["docker", "container", "inspect", name], capture_output=True, timeout=8)
+    if result.returncode == 0:
+        subprocess.run(["docker", "rm", "--force", name], stdout=subprocess.PIPE, check=True, timeout=30)
 
 
 def ensure_network():

@@ -1,0 +1,9 @@
+[Unit]
+Description=Bounded storage for Edging Hub staging
+ConditionPathExists=/etc/edging-hub-preview/preview.ext4
+
+[Mount]
+What=/etc/edging-hub-preview/preview.ext4
+Where=/var/lib/edging_preview
+Type=ext4
+Options=loop,nodev,nosuid,noexec

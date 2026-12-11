@@ -22,5 +22,7 @@ table inet edging_hub_preview {
         iifname "eh-preview" ip daddr @nonpublic_ipv4 drop
         iifname "eh-preview" oifname != "eth0" drop
         iifname "eh-preview" fib daddr type local drop
+        oifname "eh-preview" ct state established,related accept
+        oifname "eh-preview" drop
     }
 }

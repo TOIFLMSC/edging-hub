@@ -20,9 +20,10 @@ def test_preview_only_mounts_its_profile_and_game_lock(runtime, tmp_path):
     profile.mkdir(parents=True)
     lock.touch()
     args = runtime.run_arguments(image, profile, lock, name="edging-hub-preview",
-                                 revision="1" * 40, port=18765, public_origin="https://test.example.org")
+                                 revision="1" * 40, live=True, public_origin="https://test.example.org")
     assert args[:2] == ["docker", "run"]
-    assert args[args.index("--publish") + 1] == "127.0.0.1:18765:8764"
+    assert "--publish" not in args and "--restart" not in args
+    assert args[args.index("--ip") + 1] == runtime.PREVIEW_ADDRESS
     assert args[args.index("--network") + 1] == runtime.NETWORK
     assert "--privileged" not in args and "--read-only" in args
     assert args[args.index("--cap-drop") + 1] == "ALL"

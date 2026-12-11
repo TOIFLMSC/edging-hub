@@ -1,25 +1,28 @@
 """Install a verified preview without handing deployment credentials to its code."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from http.client import HTTPConnection, HTTPException
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from time import monotonic, sleep
-from urllib.error import URLError
 from urllib.parse import urlencode
-from urllib.request import urlopen
 
-from runtime import UID, build_image, copy_profile, ensure_network, migrate_profile, own_profile, run_arguments
+from runtime import (PREVIEW_ADDRESS, UID, build_image, clear_container, copy_profile, ensure_network,
+                     migrate_profile, own_profile, run_arguments)
 from staging import StagingFeed, WORKFLOW
 
 
-ROOT = Path("/var/lib/edging-hub-preview")
+ROOT = Path("/var/lib/edging_preview")
+MAX_STORAGE = 8 * 1024**3
 CONF = Path("/etc/edging-hub-preview")
-PORT = 18765
+PORT = 8764
+HEALTH_LIMIT = 8192
 TIMEOUT = 45
 BASE_IMAGE = re.compile(r"(?:docker\.io/)?(?:library/)?python:3\.12[.a-z0-9-]*@sha256:[a-f0-9]{64}")
 
@@ -73,9 +76,14 @@ class ContainerPreview:
     @staticmethod
     def health():
         try:
-            with urlopen(f"http://127.0.0.1:{PORT}/api/health", timeout=2) as response:
-                return json.load(response)
-        except (URLError, OSError, ValueError):
+            with closing(HTTPConnection(PREVIEW_ADDRESS, PORT, timeout=2)) as connection:
+                connection.request("GET", "/api/health", headers={"Host": "127.0.0.1"})
+                response = connection.getresponse()
+                if response.status != 200 or not 1 <= (response.length or 0) <= HEALTH_LIMIT:
+                    return {}
+                payload = json.loads(response.read(HEALTH_LIMIT))
+                return payload if isinstance(payload, dict) else {}
+        except (HTTPException, OSError, ValueError):
             return {}
 
     def wait(self, build):
@@ -91,21 +99,15 @@ class ContainerPreview:
     def stop(self, build):
         docker("stop", "--time", "20", self.name(build))
 
-    @staticmethod
-    def remove_named(name):
-        exists = subprocess.run(["docker", "container", "inspect", name], capture_output=True)
-        if exists.returncode == 0:
-            docker("rm", "--force", name)
-
     def remove(self, build):
-        self.remove_named(self.name(build))
+        clear_container(self.name(build))
 
     def start_previous(self, build):
         docker("start", self.name(build))
 
     def launch(self, build):
         command = run_arguments(self.image(build), self.profile(build), self.root / "game-start.lock",
-                                name=self.name(build), revision=build["revision"], port=PORT,
+                                name=self.name(build), revision=build["revision"], live=True,
                                 public_origin=self.config.get("public_origin"))
         command.insert(2, "--detach")
         subprocess.run(command, check=True, stdout=subprocess.PIPE)
@@ -118,7 +120,7 @@ class ContainerPreview:
         image = self.image(build)
         migrate_profile(image, path)
         name = "edging-hub-preview-smoke"
-        self.remove_named(name)
+        clear_container(name)
         command = run_arguments(image, path, None, name=name, revision=build["revision"])
         command.insert(2, "--detach")
         subprocess.run(command, check=True, stdout=subprocess.PIPE)
@@ -151,12 +153,13 @@ class ContainerPreview:
         self.save(state)
 
     def switch(self, build, preview):
-        ensure_network()
         with self.game_fence():
             state = self.read()
             live = state["live"]
-            if live is not None and self.health().get("active_game") is not False:
-                return False
+            if live is not None:
+                health = self.health()
+                if health.get("revision") != live["revision"] or health.get("active_game") is not False:
+                    return False
             self.feed.check_current(preview)
             state["pending"] = build
             self.save(state)
@@ -181,6 +184,18 @@ class ContainerPreview:
             self.save({"live": build, "previous": live, "pending": None})
             return True
 
+    def retire(self, build, *retained):
+        if build is None:
+            return
+        profile = self.profile(build)
+        if profile.parent != self.root / "profiles" or not re.fullmatch(r"[1-9][0-9]*", profile.name):
+            raise ValueError("invalid retired staging profile")
+        self.remove(build)
+        if profile.exists():
+            shutil.rmtree(profile)
+        if not any(item and item["revision"] == build["revision"] for item in retained):
+            subprocess.run(["docker", "image", "rm", self.image(build)], capture_output=True, timeout=30)
+
     def latest_run(self):
         query = urlencode({"branch": "main", "event": "workflow_dispatch", "status": "success",
                            "actor": self.feed.owner, "per_page": 1})
@@ -189,10 +204,18 @@ class ContainerPreview:
 
     def poll(self):
         with locked(self.root / "deploy.lock"):
+            ensure_network()
             state = self.read()
             if state["pending"] is not None:
                 with self.game_fence():
                     self.recover(state)
+            live = state["live"]
+            if live is not None and not self.health():
+                activity = docker("inspect", "--format", "{{.State.Status}}", self.name(live)).stdout.strip()
+                if activity in {"created", "exited"}:
+                    self.start_previous(live)
+                    if not self.wait(live):
+                        raise RuntimeError("staging did not recover after server restart")
             run_id = self.latest_run()
             if run_id is None or run_id in ((state["live"] or {}).get("run"), state.get("rejected_run")):
                 return
@@ -207,11 +230,13 @@ class ContainerPreview:
                             Path(__file__).with_name("adapter.py"))
                 self.smoke(build, directory)
                 if self.switch(build, preview):
+                    self.retire(state.get("previous"), state["live"], build)
                     print(f"staging now serves PR #{preview.pr} at {preview.revision}", flush=True)
                 elif self.profile(build).exists():
                     current = self.read()
                     current["rejected_run"] = run_id
                     self.save(current)
+                    self.retire(build, current["live"], current.get("previous"))
 
 
 def main():
@@ -222,7 +247,8 @@ def main():
     if not BASE_IMAGE.fullmatch(config["base_image"]):
         raise SystemExit("use a digest-pinned Python 3.12 Docker Official Image")
     token = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "github-token").read_text().strip()
-    ROOT.mkdir(mode=0o700, exist_ok=True)
+    if not ROOT.is_mount() or shutil.disk_usage(ROOT).total > MAX_STORAGE:
+        raise SystemExit("mount the dedicated, size-limited staging volume before starting")
     (ROOT / "profiles").mkdir(mode=0o700, exist_ok=True)
     lock = ROOT / "game-start.lock"
     lock.touch(mode=0o600, exist_ok=True)
