@@ -1,4 +1,5 @@
 import asyncio
+from random import Random
 from time import perf_counter
 
 import pytest
@@ -40,6 +41,8 @@ def test_hand_off_to_manual_keeps_yes_available(tmp_path):
 
 @pytest.mark.parametrize('manual_first',[False,True])
 def test_live_civet_confirmation_and_false_feedback(tmp_path,monkeypatch,manual_first):
+    monkeypatch.setattr("edging_hub.session.Random", lambda: Random(4))
+
     async def scenario():
         clock = [perf_counter()]
         monkeypatch.setattr('edging_hub.live.perf_counter',lambda:clock[0])
@@ -136,6 +139,8 @@ def test_early_stop_requires_separate_clearance_and_does_not_rearm(tmp_path,monk
 
 @pytest.mark.parametrize('lose_signal',[False,True])
 def test_blind_handy_control_still_has_manual_wait_safety_deadline(tmp_path,monkeypatch,lose_signal):
+    monkeypatch.setattr("edging_hub.session.Random", lambda: Random(4))
+
     async def scenario():
         clock = [perf_counter()]
         monkeypatch.setattr('edging_hub.live.perf_counter',lambda:clock[0])
