@@ -100,6 +100,8 @@ def replay(rows, configuration, purpose):
             last_baseline_fresh = None
             if phase == eligible:
                 boundaries[interval]["gap"] = True
+        elif kind == "refill_recovered":
+            detector.rebase(row["baseline_kpa"])
         elif kind == "pressure":
             pose = Sample(now, row["local_seq"], row["generation"], row["pressure_kpa"], row["quality"])
             decisions = detector.update(pose, phase=phase, window=interval)

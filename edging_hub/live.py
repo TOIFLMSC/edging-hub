@@ -34,7 +34,8 @@ class Command(BaseModel):
     command_id: str = Field(min_length=1,max_length=128)
     action: Literal["play","claim","pause","resume","E","R","O","continue","end","volume","shown",
                     "wait_for_e","enable_edge_timer","confirm_edge","confirm_full",
-                    "confirm_ruin_active","confirm_lube","handy_stop","stop_session","civet_false_edge"]
+                    "confirm_ruin_active","confirm_lube","handy_stop","stop_session","civet_false_edge",
+                    "civet_refill_done"]
     preset: str | None = None
     game: str | None = None
     ui_protocol: int | None = None
@@ -114,6 +115,9 @@ class LiveGame:
         self.tickets.discard(ticket)
         self.owner_checks.pop(ticket, None)
         if self.owner == ticket:
+            if self.civet is not None and self.civet.refill.state is not None:
+                self.civet.refill.discontinuity()
+                self.civet.refill.pause_owner = None
             self.owner = None
             self.handy_reconnect = None
             if self.handy_cloud is not None:
@@ -320,6 +324,8 @@ class LiveGame:
             elif self.access_revoked:
                 self.apply(str(uuid4()), "revoke_access")
                 self.access_revoked = False
+            elif self.civet is not None and self.civet.run is not None and self.civet.refill.state is not None:
+                self.check_civet_refill()
             elif self.state["phase"] not in {"question","paused"}:
                 self.sync(self.game.advance(self.game_time(now)),now)
                 if self.civet is not None:
@@ -336,6 +342,32 @@ class LiveGame:
             if self.handy_start_at is not None:
                 self.meter.reset()
             self.release_handy_wait(now)
+
+    def refill_status(self):
+        if self.civet is None or self.civet.run is None or self.civet.refill.state is None:
+            return None
+        self.civet.stream.poll()
+        if self.handy_session and self.handy_cloud is not None and not self.handy_cloud.stop_confirmed:
+            return "handy_unconfirmed" if self.handy_cloud.unconfirmed else "handy_stopping"
+        if self.civet.stream.state != "streaming":
+            return "lost"
+        return self.civet.refill.state
+
+    def check_civet_refill(self):
+        refill = self.civet.refill
+        if self.state["phase"] not in {"paused", "question"}:
+            if self.apply(str(uuid4()), "system_pause")["phase"] == "paused":
+                refill.pause_owner = self.owner
+                self.civet_hint = None
+            return
+        if self.state["phase"] != "paused" or self.handy_session or self.refill_status() != "ready":
+            return
+        check = self.owner_checks.get(self.owner)
+        if (self.owner not in self.tickets or refill.continue_owner != self.owner
+                or refill.pause_owner != self.owner or (check is not None and not check())):
+            return
+        if self.apply(str(uuid4()), "resume")["phase"] != "paused":
+            self.civet.finish_refill()
 
     def apply_civet(self, now):
         capture = self.civet
@@ -471,6 +503,22 @@ class LiveGame:
             return self.state
         if cmd.ticket != self.owner:
             raise HTTPException(403,"Доступен только просмотр")
+        refill_status = self.refill_status()
+        if cmd.action == "civet_refill_done":
+            if self.state["phase"] != "paused" or refill_status not in {"pump", "settling", "ready"}:
+                raise HTTPException(409, "Дождитесь остановки игры и восстановления связи")
+            self.civet.refill.confirmed(cmd.ticket)
+            return self.state
+        if refill_status is not None:
+            if cmd.action == "pause":
+                self.civet.refill.pause_owner = None
+            if cmd.action == "resume":
+                if self.state["phase"] != "paused" or refill_status != "ready":
+                    raise HTTPException(409, "Дождитесь стабильного давления Civet")
+                cloud = self.handy_cloud
+                if cloud is not None and cloud.armed and (
+                        not cloud.available or not cloud.heartbeat_received or cloud.clock() >= cloud.lease_until):
+                    raise HTTPException(409, "Проверьте связь с Handy перед продолжением")
         if cmd.action == "civet_false_edge":
             if self.civet is None or not self.active() or not cmd.civet_candidate:
                 raise HTTPException(409,"Нет автоподтверждения Civet")
@@ -515,6 +563,8 @@ class LiveGame:
                 self.validate_handy_selection(cmd)
         input_clock = cmd.input_clock.model_dump() if cmd.input_clock is not None else None
         result = self.apply(cmd.command_id,cmd.action,input_clock=input_clock,rearm_handy=rearm_handy)
+        if cmd.action == 'resume' and was_paused and result['phase'] != 'paused' and refill_status == "ready":
+            self.civet.finish_refill()
         if cmd.action == 'resume' and was_paused and result['phase'] != 'paused' and not self.handy.armed:
             self.handy_selected = False
         self.storage_message = None
@@ -563,6 +613,8 @@ class LiveGame:
         return dict(state=state, beat=beat, preset=self.preset, media_settings=settings,
                     name=self.name, control=self.owner == ticket, available=self.owner is None,
                     civet_available=self.civet is not None,
+                    civet_refill=self.refill_status() if self.owner == ticket else None,
+                    civet_refill_handy=self.handy_session,
                     civet_motion=(self.civet.motion() if self.civet is not None and self.owner == ticket else None),
                     civet_blind=bool(self.civet and self.civet.run and self.civet.run.blind),
                     civet_markers=bool(state and state["phase"] != "finished" and self.owner == ticket

@@ -58,6 +58,10 @@ class DetectorPair:
         self.score = 0.
         self.peak_ready = True
 
+    def rebase(self, pressure_kpa):
+        self.baseline = pressure_kpa
+        self.reset()
+
     def update(self, sample, *, phase, window):
         if sample.quality != "fresh":
             self.reset()
@@ -73,8 +77,12 @@ class DetectorPair:
         self.last = t
         p = self.parameters
         signal = sample.pressure_kpa - self.baseline
-        if phase in {"warmup", "play"} and abs(signal) <= max(.04, 3 * p.noise_kpa):
+        if signal < 0:
+            # Follow slow leaks across phases without treating fast dips as a new baseline.
+            self.baseline -= min(-signal, .04 * dt)
+        elif phase in {"warmup", "play"} and signal <= max(.04, 3 * p.noise_kpa):
             self.baseline += (1 - exp(-dt / 12)) * signal
+        signal = sample.pressure_kpa - self.baseline
 
         decisions = []
         if self._fast(t, signal):

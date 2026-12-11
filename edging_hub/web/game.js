@@ -160,7 +160,7 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
     <div class="game-center"><h1 tabindex="-1"></h1><p data-duration-estimate hidden>Считаем длительность…</p>
       <p data-handy-mode role="status" hidden></p>
       <p data-preparing role="status" hidden>Готовим первое медиа…</p>
-      <p data-cue hidden></p><button data-primary class="primary"></button>
+      <p data-cue hidden></p><p data-refill-status role="status" hidden></p><button data-primary class="primary"></button>
       <label class="edge-auto" data-edge-auto hidden>
         <input type="checkbox" aria-label="Автоподтверждение Edge"><span></span>
       </label></div>
@@ -207,6 +207,8 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
   const taskCard=q('[data-task]'), taskTitle=q('[data-task-title]'), taskStage=q('[data-task-stage]');
   const taskLeft=q('[data-task-left]'), taskProgress=taskCard.querySelector('progress');
   const dialogue=q('[data-dialogue]'), cue=q('[data-cue]'), prompt=q('h1');
+  const refillStatus=q('[data-refill-status]');
+  let previousRefill=null,refillConnecting=false;
   const duration=q('[data-duration-estimate]'), counters=q('[data-counts]');
   let forecastRequest=0;
   const mediaStatus=q('[data-media-status]'),mediaRetry=q('[data-retry-media]');
@@ -705,7 +707,8 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
     q('[data-handy-mode]').hidden=Boolean(state || !account || !q('[data-handy-mode]').textContent);
     if (!duration.hidden && !forecastRequest) refreshForecast();
     q('.bottom-left').hidden=q('.bottom-right').hidden=!state;
-    pause.disabled=!data.control || !state?.actions.includes(phase==='paused'?'resume':'pause') ||
+    const refill=data.control && phase==='paused' ? data.civet_refill : null;
+    pause.disabled=Boolean(refill) || !data.control || !state?.actions.includes(phase==='paused'?'resume':'pause') ||
       Boolean(data.handy_reconnect_pending) || handy.reconnectPending();
     pause.textContent=phase==='paused'?'P · Продолжить':'P · Пауза';
     for (const key of keys) key.disabled=data.handy_waiting || !data.control || !state?.actions.includes(key.dataset.action);
@@ -730,32 +733,78 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
     const claim=state && !data.control && data.available;
     q('[data-view-only]').hidden=!(state && !data.control && !claim);
     q('.game-center').classList.toggle('edge-prompt',Boolean(ready));
-    q('.game-center').hidden=!!state && !question && !ready && !claim;
-    mixerButton.disabled=Boolean(question || ready || claim);
-    if ((question || ready || claim) && !mixer.hidden) {
+    q('.game-center').classList.toggle('refill-prompt',Boolean(refill));
+    q('.game-center').hidden=!!state && !question && !ready && !claim && !refill;
+    mixerButton.disabled=Boolean(question || ready || claim || refill);
+    if ((question || ready || claim || refill) && !mixer.hidden) {
       const focused=mixer.contains(document.activeElement);
       showMixer(false,false);
       if (focused) requestAnimationFrame(()=>{
         if (!primary.hidden && !primary.disabled) primary.focus();
       });
     }
-    const title=!state ? preset.name : claim?'Сессия приостановлена':
+    const refillCopy={
+      pump:['Подкачай пробку',data.civet_refill_handy
+        ?'Игра на паузе. После проверки давления подтверди запуск Handy.'
+        :'Игра на паузе. После подкачки игра продолжится, когда давление стабилизируется.','Подкачал'],
+      settling:['Проверяем давление',data.civet_refill_handy
+        ?'Не подкачивай. После проверки можно будет снова запустить Handy.'
+        :'Не подкачивай. Игра продолжится, когда давление стабилизируется.'],
+      ready:['Давление восстановлено','Игра продолжится с места паузы.',
+        data.handy_armed || data.handy_resume_ready?'Продолжить с Handy':'Продолжить'],
+      lost:['Нет связи с Civet','Игра на паузе. После подключения проверь давление ещё раз.',
+        refillConnecting?'Подключаем…':'Переподключить Civet'],
+      handy_stopping:['Останавливаем Handy','Дождись подтверждения остановки.'],
+      handy_unconfirmed:['Остановка Handy не подтверждена','Проверь устройство и восстанови связь через меню Handy.'],
+    }[refill];
+    const title=refillCopy?.[0] ?? (!state ? preset.name : claim?'Сессия приостановлена':
       fullConfirm?'Давай, кончай':ruinConfirm?'Разрушь свой оргазм':lubeConfirm?'Нанеси смазку':
-      edgeReady?'Ты уже на краю?':state.question ?? '';
+      edgeReady?'Ты уже на краю?':state.question ?? '');
     if (prompt.textContent!==title) prompt.textContent=title;
+    refillStatus.hidden=!refillCopy;
+    const refillDescription=refillCopy?.[1] ?? '';
+    if (refillStatus.textContent!==refillDescription) refillStatus.textContent=refillDescription;
+    if (refill && refill!==previousRefill &&
+        (!previousRefill || document.activeElement===document.body || prompt.parentElement.contains(document.activeElement))) {
+      prompt.focus({preventScroll:true});
+    }
+    previousRefill=refill;
     const line=state?.dialogue?.text ?? '';
     const inPrompt=Boolean(fullConfirm || ruinConfirm) && !claim;
     const destination=inPrompt ? cue : dialogue;
     cue.hidden=destination!==cue || !line || line.replace(/[.!?]+$/u,'')===title;
-    dialogue.hidden=destination!==dialogue || !line || Boolean(ready || question || claim);
+    dialogue.hidden=destination!==dialogue || !line || Boolean(ready || question || claim || refill);
     if (destination.textContent!==line) destination.textContent=line;
-    primary.textContent=!state?'Начать сессию':claim?'Вернуть управление':ruinConfirm?'Испорчен':lubeConfirm?'Нанес':
-      fullConfirm?'Я кончил':edgeReady?'Да (Z)':'Продолжить';
-    primary.hidden=!!state && !claim && (!(question || ready) || !data.control);
-    primary.disabled=!ticket || !!startup || (data.handy_waiting && !claim) || (edgeReady && !state.edge_confirm_allowed);
-    primary.onclick=event=>!state?startGame():command(claim?'claim':fullConfirm?'confirm_full':
-      ruinConfirm?'confirm_ruin_active':lubeConfirm?'confirm_lube':
-        edgeReady?'confirm_edge':'continue',undefined,event.timeStamp);
+    if (refillCopy) {
+      primary.hidden=!refillCopy[2];
+      primary.disabled=!ticket || Boolean(data.handy_reconnect_pending) || refillConnecting;
+      if (primary.textContent!==(refillCopy[2] ?? '')) primary.textContent=refillCopy[2] ?? '';
+      primary.onclick=async event=>{
+        if (refill!=='lost') {
+          await command(refill==='pump'?'civet_refill_done':'resume',undefined,event.timeStamp);
+          return;
+        }
+        refillConnecting=true;
+        primary.disabled=true;
+        primary.textContent='Подключаем…';
+        try {
+          await api('civet/refill/reconnect','POST',{ticket});
+          error.textContent='';
+        } catch (err) {
+          error.textContent=err.message;
+        } finally {
+          refillConnecting=false;
+        }
+      };
+    } else {
+      primary.textContent=!state?'Начать сессию':claim?'Вернуть управление':ruinConfirm?'Испорчен':lubeConfirm?'Нанес':
+        fullConfirm?'Я кончил':edgeReady?'Да (Z)':'Продолжить';
+      primary.hidden=!!state && !claim && (!(question || ready) || !data.control);
+      primary.disabled=!ticket || !!startup || (data.handy_waiting && !claim) || (edgeReady && !state.edge_confirm_allowed);
+      primary.onclick=event=>!state?startGame():command(claim?'claim':fullConfirm?'confirm_full':
+        ruinConfirm?'confirm_ruin_active':lubeConfirm?'confirm_lube':
+          edgeReady?'confirm_edge':'continue',undefined,event.timeStamp);
+    }
     q('[data-edge-countdown]').hidden=phase!=='countdown';
     if (phase==='countdown') q('[data-edge-countdown] strong').textContent=state.seconds_left;
     syncPromptTimer();

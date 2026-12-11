@@ -3,11 +3,13 @@ from random import Random
 from time import perf_counter
 
 import pytest
+from fastapi import HTTPException
 
 from handy_fixture import MockHandy
 from edging_hub.civet.capture import CivetCapture
 from edging_hub.civet.detectors import Parameters
 from edging_hub.civet.transport import SimulatedTransport
+from edging_hub.handy_cloud import CloudHandy
 from edging_hub.live import Command, LiveGame
 from edging_hub.store import Store
 
@@ -204,3 +206,100 @@ def test_disconnected_civet_does_not_replace_the_regular_timer_and_scale_follows
         assert capture.scale is None and not capture.allowed('edge',handy=False)
         await capture.stream.close()
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('with_handy', [False, True])
+def test_refill_freezes_game_and_ignores_pump_packets(tmp_path, monkeypatch, with_handy):
+    async def scenario():
+        clock = [perf_counter()]
+        def elapsed_clock():
+            return clock[0]
+
+        def clock_ns():
+            return round(clock[0] * 1e9)
+
+        monkeypatch.setattr('edging_hub.live.perf_counter', elapsed_clock)
+        monkeypatch.setattr('edging_hub.live.perf_counter_ns', clock_ns)
+        monkeypatch.setattr('edging_hub.civet.capture.perf_counter_ns', clock_ns)
+        transport = SimulatedTransport()
+        capture = CivetCapture(tmp_path / 'civet.db', transport)
+        capture.stream.clock = clock_ns
+        await capture.stream.scan()
+        await capture.stream.connect('simulated')
+        store = Store(tmp_path / 'hub.db')
+        key = store.save(preset('denial', edges=1, ruins=0, full=0, interval=80))['id']
+        output = MockHandy() if with_handy else None
+        live = LiveGame(store, civet=capture, handy_output=output)
+        ticket = live.connect()
+        live.command(Command(ticket=ticket, command_id='start', action='play', preset=key, handy=with_handy))
+        game = live.game.id
+
+        def sample(kpa, ticks=1):
+            pressure = round(kpa * 100).to_bytes(2, 'little', signed=True)
+            data = bytes.fromhex('d001000000000000') + pressure + bytes(7)
+            for _ in range(ticks):
+                clock[0] += .101
+                transport.connection.notify(data)
+                live.tick()
+
+        sample(2, 20)
+        sample(.3, 10)
+        sample(2)
+        assert live.state['phase'] == 'play'
+        sample(.3, 31)
+        assert live.refill_status() == 'pump' and live.state['phase'] == 'paused'
+        assert live.state['bpm'] == 0
+        if output:
+            assert output.position is None and output.stops
+        frozen = live.state['elapsed']
+        resume = Command(ticket=ticket, game=game, command_id='resume', action='resume')
+        with pytest.raises(HTTPException, match='стабильного давления'):
+            live.command(resume)
+        sample(4, 25)
+        assert live.refill_status() == 'pump'
+        assert not capture.samples and not capture.reference_samples
+        done = Command(ticket=ticket, game=game, command_id='done', action='civet_refill_done')
+        live.command(done)
+        sample(.3, 83)
+        assert live.refill_status() == 'pump' and live.state['elapsed'] == frozen
+        live.command(done)
+        sample(1, 15)
+        sample(4)
+        sample(1, 12)
+        assert live.refill_status() == 'settling' and live.state['elapsed'] == frozen
+        transport.connection.drop()
+        live.tick()
+        assert live.refill_status() == 'lost' and live.state['phase'] == 'paused'
+        await capture.stream.connect('simulated')
+        sample(1, 30)
+        assert live.refill_status() == 'pump'
+        live.command(done)
+        sample(1, 21)
+        if with_handy:
+            assert live.refill_status() == 'ready' and live.state['phase'] == 'paused'
+            assert output.position is None
+            live.command(resume)
+        assert live.state['phase'] == 'play' and live.refill_status() is None
+        assert live.state['elapsed'] == frozen
+        assert capture.display_origin == 1
+        await capture.stream.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('model', ['H01', 'H02', 'H02_pro'])
+def test_unconfirmed_handy_stop_takes_priority_over_civet_link_loss(tmp_path, model):
+    cloud = CloudHandy()
+    cloud.device_version = ('4.0.0', model)
+    capture = CivetCapture(tmp_path / 'civet.db', SimulatedTransport())
+    live = LiveGame(Store(tmp_path / 'hub.db'), civet=capture, handy_cloud=cloud)
+    live.handy_session = True
+    capture.begin('game', 'battle', 0, parameters={}, with_handy=True)
+    capture.refill.state = 'pump'
+    cloud.stopping = True
+    assert live.refill_status() == 'handy_stopping'
+    cloud.stopping = False
+    cloud.unconfirmed = True
+    assert live.refill_status() == 'handy_unconfirmed'
+    cloud.unconfirmed = False
+    assert live.refill_status() == 'lost'

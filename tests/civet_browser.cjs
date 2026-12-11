@@ -199,9 +199,40 @@ async function check() {
     assert.ok(observed.events.some(event=>event.kind==='pressure'));
     assert.ok(observed.events.some(event=>event.kind==='calibration_marker'));
     assert.equal('ticket' in observed,false);
+    await page.setViewportSize({width:375,height:667});
+    assert.ok((await fixture('refill_trigger')).ok());
+    const keepLow=fixture('refill_keep_low');
+    await page.getByRole('heading',{name:'Подкачай пробку'}).waitFor();
+    const refill=button('Подкачал');
+    await refill.focus();
+    await page.waitForTimeout(300);
+    assert.ok(await refill.evaluate(element=>element===element.ownerDocument.activeElement));
+    await page.keyboard.press('p');
+    assert.ok(await refill.isVisible());
+    await page.keyboard.press('Enter');
+    await page.getByRole('heading',{name:'Проверяем давление'}).waitFor();
+    assert.ok((await keepLow).ok());
+    assert.ok((await fixture('drop')).ok());
+    await page.getByRole('heading',{name:'Нет связи с Civet'}).waitFor();
+    const [reconnected]=await Promise.all([
+      page.waitForResponse('**/api/civet/refill/reconnect'),
+      button('Переподключить Civet').click(),
+    ]);
+    assert.ok(reconnected.ok(),await reconnected.text());
+    const afterReconnect=fixture('refill_stable');
+    await refill.click();
+    assert.ok((await afterReconnect).ok());
+    assert.ok((await fixture('refill_stable')).ok());
+    await page.getByRole('heading',{name:'Проверяем давление'}).waitFor({state:'hidden'});
     await button('Завершить').click();
     await download.waitFor();
-    console.log('PASS: Chrome, Civet pairing, calibration, live pressure and animation, blind recording and export.');
+    const refillResponse=await page.request.get(url+await download.getAttribute('href'));
+    const refillRows=(await refillResponse.text()).trim().split('\n').map(line=>JSON.parse(line));
+    const gap=refillRows.findIndex(row=>row.kind==='gap' && row.reason==='civet_refill');
+    const recovered=refillRows.findIndex(row=>row.kind==='refill_recovered');
+    assert.ok(gap>=0 && recovered>gap);
+    assert.ok(refillRows.slice(gap+1,recovered).every(row=>row.kind!=='pressure'));
+    console.log('PASS: Chrome, Civet pairing, calibration, blind recording, refill, reconnect, keyboard and export.');
   } finally {
     await browser?.close();
     server.kill();

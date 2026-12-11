@@ -69,6 +69,19 @@ def civet_router(capture, live, store):
             raise HTTPException(422, str(exc)) from exc
         return player_status()
 
+    @routes.post("/refill/reconnect")
+    async def reconnect_for_refill(action: SensorAction):
+        allow_device_change(action.ticket)
+        if not live.active() or live.refill_status() != "lost" or stream.selected is None:
+            raise HTTPException(409, "Переподключение доступно при потере связи во время подкачки")
+        try:
+            await stream.connect(stream.selected.id)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if stream.state == "error":
+            raise HTTPException(503, stream.error)
+        return {"state": stream.state}
+
     @routes.post("/disconnect")
     async def disconnect(action: SensorAction):
         allow_device_change(action.ticket)

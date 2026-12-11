@@ -6,6 +6,7 @@ from uuid import uuid4
 from .calibration import Calibration, PHASES
 from .detectors import DetectorPair, Parameters
 from .recordings import CivetRecordings
+from .refill import Refill
 from .stream import CivetStream, Sample
 
 MANUAL_ACTIONS = {"E", "R", "O", "confirm_edge", "confirm_full", "confirm_ruin_active"}
@@ -54,9 +55,18 @@ class CivetCapture:
         self.false_marks = set()
         self.zeroing = False
         self.stream_epoch = str(uuid4())
+        self.refill = Refill()
 
     def on_sensor_event(self, event):
         if event["kind"] == "pressure":
+            if self.run is not None:
+                if self.refill.update(event, self.live_phase):
+                    self.samples.clear()
+                    self.reference_samples.clear()
+                    self.candidates.clear()
+                    self.append({"kind":"gap","received_ns":event["received_ns"],"reason":"civet_refill"})
+                if self.refill.state is not None:
+                    return
             event = event | {"baseline_matches":self.stream.baseline_matches}
             self.samples.append(event)
             self.reference_samples.append(event)
@@ -70,6 +80,7 @@ class CivetCapture:
             self.attach(event["received_ns"])
             event = event | {"device":self.device}
         elif event["kind"] == "gap":
+            self.refill.discontinuity()
             self.samples.clear()
             self.reference_samples.clear()
             self.display_origin = None
@@ -82,6 +93,8 @@ class CivetCapture:
 
     def status(self, enabled):
         stream = self.stream.status()
+        if self.refill.state is not None:
+            stream["sample"] = None
         return stream | {
             "recording": self.log.active.game_id if self.log.active and self.enabled else None,
             "recording_error": self.log.error,
@@ -97,6 +110,7 @@ class CivetCapture:
         self.pending_truncated = False
         self.disabled_before_attach = not enabled
         self.run = Run(game_id, mode, at, parameters, blind, use, with_handy)
+        self.refill = Refill()
         self.profiles = self.calibration.active.copy()
         self.detectors = {}
         for purpose, profile in tuple(self.profiles.items()):
@@ -192,8 +206,23 @@ class CivetCapture:
             self.false_marks.add(identifier)
             self.append({"kind":"false_edge","received_ns":perf_counter_ns(),"candidate_id":identifier})
 
+    def finish_refill(self):
+        baseline = self.refill.finish()
+        for detector in self.detectors.values():
+            detector.rebase(baseline)
+        if self.scale is not None:
+            profile = self.profiles.get("edge") or self.profiles.get("early")
+            parameters = profile["parameters"]
+            self.stream.baseline_matches = (self.stream.baseline_matches is True
+                                            and abs(baseline-parameters["baseline_kpa"])
+                                            <= max(.35, 4*parameters["noise_kpa"]))
+            self.scale = self.scale | {"baseline_kpa":baseline}
+        self.display_origin = baseline
+        # A refill is not a new calibration or authorization for device automation.
+        self.append({"kind":"refill_recovered","received_ns":perf_counter_ns(),"baseline_kpa":baseline})
+
     def motion(self):
-        if self.run is None or self.run.blind or not self.visible:
+        if self.run is None or self.run.blind or not self.visible or self.refill.state is not None:
             return None
         status = self.stream.status()
         sample = status["sample"]
@@ -279,6 +308,7 @@ class CivetCapture:
             self.log.finish(current.game_id, at, state["reason"])
             self.pending.clear()
             self.run = None
+            self.refill = Refill()
 
     def transition(self, *, action, command, input_clock, phase, events, effects, received_ns):
         if self.run is None:

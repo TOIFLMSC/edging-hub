@@ -56,6 +56,11 @@
 .game-center button+button {margin-left:8px}
 .edge-prompt {max-width:min(340px,calc(100vw - 32px));padding:16px 20px}
 .edge-prompt h1 {font-size:clamp(17px,2vw,22px);margin-bottom:12px}
+.refill-prompt {width:min(360px,calc(100% - 32px));max-width:initial;text-align:left}
+.refill-prompt h1 {font-size:clamp(19px,3vw,26px);margin:0 0 8px}
+.refill-prompt [data-refill-status] {margin:0;color:var(--muted);line-height:1.45}
+.refill-prompt [data-primary] {margin-top:16px}
+.game-stage:has(.refill-prompt) .game-media {filter:brightness(.62)}
 .edge-auto {display:flex;align-items:center;justify-content:center;gap:8px;margin-top:12px;font-size:13px;cursor:pointer}
 .edge-auto input {margin:0;accent-color:var(--gold)}
 .edge-countdown {position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);display:grid;gap:6px;
@@ -95,6 +100,12 @@
   .game-bottom .marker-controls button {min-width:36px;padding-inline:6px;font-size:13px}
   .game-stage .bottom-right > .glass {padding:4px 7px;font-size:12px}
   .game-center {padding:14px;width:max-content;max-width:calc(100% - 36px)}
+}
+@media (max-width:480px) {
+  .game-stage:has(.refill-prompt) .screen-controls {flex-wrap:wrap;max-width:calc(100vw - 120px)}
+  .game-stage:has(.refill-prompt) :is(.handy-panel,.civet-panel) {
+    top:154px;max-height:calc(100% - 178px)
+  }
 }
 @media (max-width:350px) {
   .marker-controls span {display:none}

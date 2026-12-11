@@ -29,6 +29,13 @@ def main():
             for raw in ("0000", "e7ff", "1603", "a806", "1603"):
                 link.notify(bytes.fromhex(f"d001000000000000{raw}00000000000000"))
                 await asyncio.sleep(.1)
+        elif action in {"refill_trigger", "refill_stable", "refill_keep_low"}:
+            values = {"refill_trigger": [(200, 21), (30, 32)],
+                      "refill_stable": [(120, 25)], "refill_keep_low": [(30, 22)]}[action]
+            for value, count in values:
+                for _ in range(count):
+                    link.notify(bytes.fromhex("d001000000000000") + value.to_bytes(2, "little") + bytes(7))
+                    await asyncio.sleep(.101)
         elif action == "drop":
             link.drop()
         elif action == "buffered":
