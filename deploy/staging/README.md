@@ -17,7 +17,7 @@ sudo install -m 0644 deploy/staging/{edging-hub-preview.service,edging-hub-previ
 sudo install -m 0600 deploy/staging/project.example.json /etc/edging-hub-preview/project.json
 sudo install -m 0600 /path/to/private/github-token /etc/edging-hub-preview/github-token
 sudo install -d -m 0700 /var/lib/edging_preview
-sudo sh -ec 'test ! -e "$1" && umask 077 && fallocate -l 8G "$1" && mkfs.ext4 -q -m 0 "$1"' sh /etc/edging-hub-preview/preview.ext4
+sudo sh -ec 'test ! -e "$1" && umask 077 && fallocate -l 8G "$1" && mkfs.ext4 -q -m 5 "$1"' sh /etc/edging-hub-preview/preview.ext4
 sudo systemctl daemon-reload
 ```
 

@@ -11,6 +11,7 @@ TimeoutStartSec=15min
 UMask=0077
 LoadCredential=github-token:/etc/edging-hub-preview/github-token
 ProtectHome=true
+Environment=DOCKER_CONFIG=/var/lib/edging_preview/docker-cli
 PrivateTmp=true
 NoNewPrivileges=true
 ExecStart=/usr/bin/python3 -B /usr/local/lib/edging-hub-preview/preview.py

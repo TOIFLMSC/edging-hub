@@ -1,8 +1,9 @@
 """Install a verified preview without handing deployment credentials to its code."""
 
 import argparse
-from contextlib import closing, contextmanager
-from http.client import HTTPConnection, HTTPException
+import asyncio
+from contextlib import contextmanager
+from email.parser import BytesHeaderParser
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ from urllib.parse import urlencode
 
 from runtime import (PREVIEW_ADDRESS, UID, build_image, clear_container, copy_profile, ensure_network,
                      migrate_profile, own_profile, run_arguments)
-from staging import StagingFeed, WORKFLOW
+from staging import Preview, StagingFeed, WORKFLOW
 
 
 ROOT = Path("/var/lib/edging_preview")
@@ -23,6 +24,7 @@ MAX_STORAGE = 8 * 1024**3
 CONF = Path("/etc/edging-hub-preview")
 PORT = 8764
 HEALTH_LIMIT = 8192
+HEALTH_TIMEOUT = 2
 TIMEOUT = 45
 BASE_IMAGE = re.compile(r"(?:docker\.io/)?(?:library/)?python:3\.12[.a-z0-9-]*@sha256:[a-f0-9]{64}")
 
@@ -34,6 +36,29 @@ def locked(path):
     with path.open("a") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         yield
+
+
+async def read_health():
+    async with asyncio.timeout(HEALTH_TIMEOUT):
+        reader, writer = await asyncio.open_connection(PREVIEW_ADDRESS, PORT, limit=HEALTH_LIMIT)
+        try:
+            writer.write(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            raw = await reader.readuntil(b"\r\n\r\n")
+            status, _, headers = raw.partition(b"\r\n")
+            if status.split()[1:2] != [b"200"]:
+                return {}
+            headers = BytesHeaderParser().parsebytes(headers)
+            lengths = headers.get_all("Content-Length", [])
+            if len(lengths) != 1 or headers.get("Transfer-Encoding") is not None:
+                return {}
+            length = int(lengths[0])
+            if not 1 <= length <= HEALTH_LIMIT:
+                return {}
+            payload = json.loads(await reader.readexactly(length))
+            return payload if isinstance(payload, dict) else {}
+        finally:
+            writer.close()
 
 
 def docker(*args):
@@ -76,14 +101,8 @@ class ContainerPreview:
     @staticmethod
     def health():
         try:
-            with closing(HTTPConnection(PREVIEW_ADDRESS, PORT, timeout=2)) as connection:
-                connection.request("GET", "/api/health", headers={"Host": "127.0.0.1"})
-                response = connection.getresponse()
-                if response.status != 200 or not 1 <= (response.length or 0) <= HEALTH_LIMIT:
-                    return {}
-                payload = json.loads(response.read(HEALTH_LIMIT))
-                return payload if isinstance(payload, dict) else {}
-        except (HTTPException, OSError, ValueError):
+            return asyncio.run(read_health())
+        except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
             return {}
 
     def wait(self, build):
@@ -131,7 +150,7 @@ class ContainerPreview:
             until = monotonic() + TIMEOUT
             while monotonic() < until:
                 check = subprocess.run(["docker", "exec", name, "python", "-c", probe, build["revision"]],
-                                       capture_output=True, timeout=5)
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
                 if check.returncode == 0:
                     return
                 sleep(.5)
@@ -143,14 +162,33 @@ class ContainerPreview:
         pending = state["pending"]
         if pending is None:
             return
-        self.remove(pending)
         previous = state["live"]
+        self.retire(pending, previous, state.get("previous"))
         if previous is not None:
             self.start_previous(previous)
             if not self.wait(previous):
                 raise RuntimeError("previous staging release failed its health check")
         state["pending"] = None
+        state["rejected_run"] = pending["run"]
         self.save(state)
+
+    def reconcile_interrupted(self, state):
+        pending = state["pending"]
+        health = self.health()
+        if health.get("revision") == pending["revision"]:
+            try:
+                if (health.get("status"), health.get("account_mode")) != ("ok", "managed"):
+                    raise ValueError("the interrupted release is not healthy")
+                self.feed.check_current(Preview(pending["pr"], pending["revision"]))
+            except (OSError, ValueError):
+                if health.get("active_game") is not False:
+                    return False
+            else:
+                self.save({"live": pending, "previous": state["live"], "pending": None})
+                self.retire(state.get("previous"), state["live"], pending)
+                return True
+        self.recover(state)
+        return True
 
     def switch(self, build, preview):
         with self.game_fence():
@@ -208,7 +246,9 @@ class ContainerPreview:
             state = self.read()
             if state["pending"] is not None:
                 with self.game_fence():
-                    self.recover(state)
+                    if not self.reconcile_interrupted(state):
+                        return
+                state = self.read()
             live = state["live"]
             if live is not None and not self.health():
                 activity = docker("inspect", "--format", "{{.State.Status}}", self.name(live)).stdout.strip()
@@ -225,18 +265,27 @@ class ContainerPreview:
             with TemporaryDirectory(prefix="verified-", dir=self.root) as temporary:
                 directory = Path(temporary)
                 preview = self.feed.unpack_preview(run_id, directory)
-                build = {"run": run_id, "revision": preview.revision}
-                build_image(directory / "ready", self.image(build), self.config["base_image"],
-                            Path(__file__).with_name("adapter.py"))
-                self.smoke(build, directory)
-                if self.switch(build, preview):
+                build = {"run": run_id, "pr": preview.pr, "revision": preview.revision}
+                admitted = rejected = False
+                try:
+                    build_image(directory / "ready", self.image(build), self.config["base_image"],
+                                Path(__file__).with_name("adapter.py"))
+                    self.smoke(build, directory)
+                    admitted = self.switch(build, preview)
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                    rejected = True
+                    print(f"staging build rejected: {type(error).__name__}", flush=True)
+                finally:
+                    if not admitted:
+                        current = self.read()
+                        if current["pending"] is None and current.get("rejected_run") != run_id:
+                            self.retire(build, current["live"], current.get("previous"))
+                            if rejected:
+                                current["rejected_run"] = run_id
+                                self.save(current)
+                if admitted:
                     self.retire(state.get("previous"), state["live"], build)
                     print(f"staging now serves PR #{preview.pr} at {preview.revision}", flush=True)
-                elif self.profile(build).exists():
-                    current = self.read()
-                    current["rejected_run"] = run_id
-                    self.save(current)
-                    self.retire(build, current["live"], current.get("previous"))
 
 
 def main():
@@ -250,6 +299,7 @@ def main():
     if not ROOT.is_mount() or shutil.disk_usage(ROOT).total > MAX_STORAGE:
         raise SystemExit("mount the dedicated, size-limited staging volume before starting")
     (ROOT / "profiles").mkdir(mode=0o700, exist_ok=True)
+    (ROOT / "docker-cli").mkdir(mode=0o700, exist_ok=True)
     lock = ROOT / "game-start.lock"
     lock.touch(mode=0o600, exist_ok=True)
     os.chown(lock, UID, UID)
