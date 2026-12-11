@@ -5,6 +5,7 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, Field
 
+from .civet.browser import BrowserTransport
 from .civet_calibration_routes import calibration_router
 from .presets import Settings
 
@@ -29,9 +30,12 @@ class RecordingPreference(SensorAction):
 def civet_router(capture, live, store):
     routes = APIRouter(prefix="/api/civet")
     stream, log = capture.stream, capture.log
+    browser = isinstance(stream.transport, BrowserTransport)
 
     def allow_device_change(ticket):
-        if live.active() and (ticket is None or ticket != live.owner):
+        peer = stream.transport.peer if browser else None
+        if ((live.active() and (ticket is None or ticket != live.owner))
+                or (peer is not None and ticket != peer.ticket)):
             raise HTTPException(403, "Доступен только просмотр")
 
     async def read_log(operation, *args, **kwargs):
@@ -56,6 +60,8 @@ def civet_router(capture, live, store):
     @routes.post("/scan")
     async def scan(action: SensorAction):
         allow_device_change(action.ticket)
+        if browser:
+            raise HTTPException(409, "Выберите Civet в диалоге Chrome")
         found = await stream.scan()
         return {"devices": [{"id": device.id, "name": device.name} for device in found], "error": stream.error,
                 "selected_id": stream.selected.id if stream.selected else None}
@@ -63,6 +69,8 @@ def civet_router(capture, live, store):
     @routes.post("/connect")
     async def connect(selection: Selection):
         allow_device_change(selection.ticket)
+        if browser:
+            raise HTTPException(409, "Выберите Civet в диалоге Chrome")
         try:
             await stream.connect(selection.device_id)
         except ValueError as exc:
@@ -72,6 +80,8 @@ def civet_router(capture, live, store):
     @routes.post("/refill/reconnect")
     async def reconnect_for_refill(action: SensorAction):
         allow_device_change(action.ticket)
+        if browser:
+            raise HTTPException(409, "Переподключите Civet через Bluetooth браузера")
         if not live.active() or live.refill_status() != "lost" or stream.selected is None:
             raise HTTPException(409, "Переподключение доступно при потере связи во время подкачки")
         try:

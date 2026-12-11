@@ -35,6 +35,7 @@ class CivetStream:
         self.battery = None
         self.sample = None
         self.generation = 0
+        self.gaps = 0
         self.malformed = 0
         self.other_notifications = 0
         self.error = None
@@ -117,6 +118,7 @@ class CivetStream:
             raise ConnectionError("Civet disconnected during setup")
 
     def _gap(self, now, reason):
+        self.gaps += 1
         last = self.sample.received_ns if self.sample else None
         self._publish("gap", now, reason=reason, last_valid_ns=last)
 

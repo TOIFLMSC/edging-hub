@@ -1,10 +1,11 @@
 import {el} from './editor.js';
 import {civetCalibration} from './civet-calibration.js';
+import {civetBluetooth} from './civet-bluetooth.js';
 
 const states={disconnected:'Не подключён',scanning:'Поиск…',connecting:'Подключение…',
   waiting:'Ожидание данных',streaming:'Поток активен',stale:'Нет актуального давления',error:'Ошибка подключения'};
 
-export function civetPanel(api, button, getTicket, getGame, usesHandy) {
+export function civetPanel(api, button, getTicket, getGame, usesHandy, account) {
   const panel=el('section',undefined,'glass civet-panel');
   panel.id='game-civet';
   panel.hidden=true;
@@ -32,7 +33,8 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy) {
   const blind=q('[data-civet-blind]');
   const connect=q('[data-connect]'), disconnect=q('[data-disconnect]'), scan=q('[data-scan]');
   let activeGame=false, busy=false, timer, expiry, epoch=0, available=false, current=null, observedAt=0;
-  let selectedId='';
+  let selectedId='', browserMode=false;
+  const bluetooth=civetBluetooth(account,getTicket);
   const use=q('[data-civet-use]');
   const calibration=civetCalibration(api,getTicket,getGame,usesHandy);
   calibration.settings.firstElementChild.after(q('[data-civet-mode-label]'));
@@ -101,8 +103,9 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy) {
     q('[data-civet-blind-label]').hidden=!service.checked || activeGame;
     use.disabled=activeGame || service.checked;
     calibration.update(connected,activeGame,service.checked);
-    scan.hidden=connected;
-    select.hidden=connect.hidden=connected || select.options.length<2;
+    scan.hidden=connected && !(browserMode && data.state==='stale');
+    text(scan,browserMode ? data.state==='stale'?'Переподключить Civet':'Подключить Civet по Bluetooth' : 'Найти Civet');
+    select.hidden=connect.hidden=browserMode || connected || select.options.length<2;
     disconnect.hidden=!connected;
     renderGraph(fresh ? data.samples : []);
     if (timely) expiry=setTimeout(()=>staleReading(data),Math.max(0,500-age));
@@ -147,6 +150,11 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy) {
   }
   const auth=()=>({ticket:getTicket()});
   scan.onclick=()=>act(async()=>{
+    if (browserMode) {
+      await bluetooth.connect({reuse:current?.state==='stale'});
+      render(await api('civet'));
+      return;
+    }
     const {devices,error:message,selected_id:confirmedId}=await api('civet/scan','POST',auth());
     const placeholder=new Option('Выберите датчик','');
     placeholder.disabled=true;
@@ -177,7 +185,10 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy) {
     show,
     startOptions:()=>({civet_mode:available && service.checked ? 'service' : 'battle',
       civet_blind:blind.checked,civet_use:available && !service.checked?use.value:'record'}),
-    update(visible, playing) {
+    reconnect:()=>browserMode ? bluetooth.connect({reuse:true}) : api('civet/refill/reconnect','POST',auth()),
+    close:()=>bluetooth.close(),
+    update(visible, playing, browser=false) {
+      browserMode=browser;
       available=visible;
       button.hidden=!visible;
       if (!visible && !panel.hidden) show(false);

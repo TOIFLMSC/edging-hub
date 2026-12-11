@@ -185,7 +185,7 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
   handy.form.classList.add('glass');
   handy.form.hidden=true;
   stage.append(handy.form);
-  const civet=civetPanel(api,q('[data-open-civet]'),()=>ticket,()=>gameId,handy.usesHandy);
+  const civet=civetPanel(api,q('[data-open-civet]'),()=>ticket,()=>gameId,handy.usesHandy,account);
   const serviceMarks=civetMarkers(api,()=>ticket);
   q('.bottom-left').append(serviceMarks);
   stage.append(civet.panel);
@@ -667,7 +667,7 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
     const phase=state?.phase;
     handyButton.hidden=!ticket || !(data.control || (!state && data.available));
     if (handyButton.hidden && !handy.form.hidden) showHandy(false);
-    civet.update(Boolean(data.civet_available && !handyButton.hidden && !data.civet_blind),Boolean(state));
+    civet.update(Boolean(data.civet_available && !handyButton.hidden && !data.civet_blind),Boolean(state),data.civet_browser);
     serviceMarks.hidden=!data.civet_markers;
     const civetSample=data.civet_motion?.sample;
     const age=civetSample ? serverClock.frameAge(civetSample.received_ns/1e9,performance.now()) : null;
@@ -685,8 +685,9 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
       finally {artifact.disabled=false;}
     };
     const civetHint=q('[data-civet-hint]');
-    civetHint.hidden=!(data.civet_hint || state?.civet_fallback);
-    civetHint.textContent=state?.civet_fallback ? 'Движение заблокировано. Подтверди Edge вручную.'
+    civetHint.hidden=!(data.civet_handy_lost || data.civet_hint || state?.civet_fallback);
+    civetHint.textContent=data.civet_handy_lost ? 'Связь с Civet потеряна. Управление Handy отключено.'
+      : state?.civet_fallback ? 'Движение заблокировано. Подтверди Edge вручную.'
       : data.civet_hint==='early' ? 'Civet · возможен ранний Edge' : 'Civet · проверь начало Edge';
     handy.updateGame(Boolean(state),Boolean(data.handy_armed),data.handy_status,data.handy_effective_stroke,
       data.handy_reconnect_version ?? null,Boolean(data.handy_resume_ready));
@@ -788,7 +789,7 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
         primary.disabled=true;
         primary.textContent='Подключаем…';
         try {
-          await api('civet/refill/reconnect','POST',{ticket});
+          await civet.reconnect();
           error.textContent='';
         } catch (err) {
           error.textContent=err.message;
@@ -897,6 +898,7 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
   }
   function dispose() {
     disposed=true;
+    civet.close();
     updateCivetMotion(null);
     civet.show(false);
     startup?.abort();
@@ -907,6 +909,7 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
     window.removeEventListener('pagehide',sleep); window.removeEventListener('pageshow',wake);
   }
   function sleep() {
+    civet.close();
     updateCivetMotion(null);
     serviceMarks.hidden=true;
     civet.show(false);
@@ -968,6 +971,7 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
         beat={...beat,pattern:active.pattern,bpm:active.bpm,clock:trackMoving?trackClock:clock,next:null,moving:false};
       }
       ticket=null;
+      civet.close();
       sound.silence();
       showHandy(false); handyButton.hidden=true;
       civet.update(false,false);

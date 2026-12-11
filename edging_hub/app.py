@@ -16,6 +16,7 @@ from starlette.routing import Route
 
 from .account_handy import ConnectionKey, DeviceEdit
 from .cache import MIB, MediaCache
+from .civet.browser import BrowserTransport
 from .civet.capture import CivetCapture
 from .civet_routes import civet_router
 from .deployment import game_start
@@ -128,6 +129,10 @@ def create_app(path: Path, *, telegram=None, handy_output=None, handy_cloud=None
     app.include_router(player_media_router(live, telegram, delivery, buffer))
     if civet is not None:
         app.include_router(civet_router(civet, live, store))
+    if isinstance(civet_transport, BrowserTransport):
+        @app.websocket("/api/civet/ws")
+        async def civet_bluetooth(ws: WebSocket):
+            await civet_transport.serve(ws, civet, live)
 
     @app.exception_handler(TelegramError)
     async def telegram_error(request, exc):

@@ -8,6 +8,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from edging_hub.app import create_app
+from edging_hub.civet.browser import BrowserTransport
 from edging_hub.civet.transport import SimulatedTransport
 from edging_hub.presets import Preset
 from edging_hub.store import Store
@@ -17,7 +18,8 @@ from tests.handy_fixture import MockHandy
 def main():
     path = Path(sys.argv[1]) / "hub.sqlite3"
     Store(path).save(Preset(name="Civet Test", warmup_enabled=False))
-    transport = SimulatedTransport(("simulated-a", "simulated-b"))
+    browser = sys.argv[3:] == ["web"]
+    transport = BrowserTransport() if browser else SimulatedTransport(("simulated-a", "simulated-b"))
     handy = MockHandy()
     app = create_app(path, civet_transport=transport, handy_output=handy)
     handy.expose_state(app)
@@ -63,7 +65,8 @@ def main():
                 capture.stream.clock = clock
         return JSONResponse({"ok": True})
 
-    app.router.routes.insert(-1, Route("/fixture/civet", replay, methods=["POST"]))
+    if not browser:
+        app.router.routes.insert(-1, Route("/fixture/civet", replay, methods=["POST"]))
     uvicorn.run(app, host="127.0.0.1", port=int(sys.argv[2]))
 
 
