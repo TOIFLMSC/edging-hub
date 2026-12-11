@@ -4,7 +4,7 @@ FROM ${PYTHON_IMAGE}
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/* \
     && python -m venv /opt/preview/runtime
-COPY adapter.py /opt/preview/adapter.py
+COPY --chmod=0644 adapter.py /opt/preview/adapter.py
 RUN --network=none --mount=type=bind,source=install-inputs,target=/wheels,readonly \
     /opt/preview/runtime/bin/pip install --no-index --find-links=/wheels /wheels/edging_hub-*.whl
 ENV PYTHONDONTWRITEBYTECODE=1
