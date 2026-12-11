@@ -218,6 +218,8 @@ class Store:
             current = Settings.model_validate_json(row[0]) if row else Settings()
             if value is not None:
                 current = current.model_copy(update={field: getattr(value, field) for field in value.model_fields_set})
+                # Staging profiles must remain readable by builds without Civet.
+                exclude = {"civet_recording"} if current.civet_recording else None
                 db.execute("INSERT INTO settings VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
-                           (current.model_dump_json(),))
+                           (current.model_dump_json(exclude=exclude),))
             return current

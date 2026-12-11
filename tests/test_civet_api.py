@@ -1,9 +1,14 @@
+import json
+from contextlib import closing
+
 from fastapi.testclient import TestClient
 
 from edging_hub.app import create_app
 from edging_hub.civet.recordings import decode_recording
 from edging_hub.civet.transport import SimulatedTransport
 from edging_hub.live import GAME_UI_PROTOCOL
+from edging_hub.presets import SettingsInput
+from edging_hub.store import Store
 
 
 def test_live_service_recording_stops_only_for_owner_and_survives_restart(tmp_path):
@@ -63,6 +68,15 @@ def test_live_service_recording_stops_only_for_owner_and_survives_restart(tmp_pa
         assert annotation['outcome'] == 'ruin' and annotation['onset_received_ns'] == meta['started_ns']
         assert client.request('DELETE', log_url, json={}).status_code == 200
         assert client.get(log_url).status_code == 404
+
+
+def test_saving_audio_without_civet_keeps_settings_compatible_with_older_builds(tmp_path):
+    store = Store(tmp_path / 'hub.sqlite3')
+    store.settings(SettingsInput(metronome_volume=40))
+    with closing(store.connect()) as db:
+        settings = json.loads(db.execute('SELECT data FROM settings WHERE id=1').fetchone()[0])
+    assert settings['metronome_volume'] == 40
+    assert 'civet_recording' not in settings
 
 
 def test_recording_preference_persists_across_restart(tmp_path):
