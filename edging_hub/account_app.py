@@ -16,6 +16,7 @@ from starlette.requests import HTTPConnection
 
 from .account_handy import AccountHandy
 from .accounts import Account, Accounts, SESSION_SECONDS
+from .civet.browser import BrowserTransport
 from .app import WebFiles, create_app
 from .handy_cloud import CloudHandy
 from .store import Store
@@ -112,15 +113,16 @@ class Attempts:
             return await asyncio.to_thread(operation, *args)
 
 
-def create_account_app(accounts: Accounts, *, installation_key=None, cloud_factory=CloudHandy, profile_factory=None,
-                       public_origin=None):
+def create_account_app(accounts: Accounts, *, installation_key=None, cloud_factory=CloudHandy,
+                       profile_factory=None, public_origin=None, civet_transport=None):
     public_origin = public_https_origin(public_origin)
     if profile_factory is None:
         installation = AccountHandy(accounts, installation_key)
 
         def profile_factory(account, path):
             return create_app(path, deployment_root=accounts.directory, handy_cloud=cloud_factory(),
-                              handy_keys=installation.for_account(account.id), public_origin=public_origin)
+                              handy_keys=installation.for_account(account.id), public_origin=public_origin,
+                              civet_transport=(civet_transport or BrowserTransport()) if account.owner else None)
 
     runtimes = Runtimes(accounts, profile_factory)
     files = WebFiles(directory=Path(__file__).with_name("web"), html=True)
@@ -256,7 +258,7 @@ def create_account_app(accounts: Accounts, *, installation_key=None, cloud_facto
         if scope["type"] == "http" and not path.startswith("/api/"):
             await files(scope, receive, send)
             return
-        if scope["type"] == "websocket" and path != "/api/live/ws":
+        if scope["type"] == "websocket" and path not in {"/api/live/ws", "/api/civet/ws"}:
             await send({"type": "websocket.close", "code": 1008})
             return
         request = HTTPConnection(scope)
@@ -268,8 +270,11 @@ def create_account_app(accounts: Accounts, *, installation_key=None, cloud_facto
             else:
                 await JSONResponse({"detail": "Выполните вход"}, 401)(scope, receive, send)
             return
+        if scope["type"] == "websocket" and path == "/api/civet/ws" and not user.owner:
+            await send({"type": "websocket.close", "code": 1008})
+            return
         profile = await runtimes.get(user)
-        child = dict(scope, account_protocol=protocol, auth_active=lambda: identity(request) is not None)
+        child = dict(scope, account_protocol=protocol, auth_active=lambda: identity(request) == user)
         await profile(child, receive, send)
 
     app.mount("/", dispatch)

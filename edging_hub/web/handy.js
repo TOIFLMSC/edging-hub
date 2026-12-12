@@ -31,7 +31,7 @@ export function handyPanel(api, {session, stop, onLimit, onMode, managed = false
   deviceTitle.hidden = true;
   form.onsubmit = event => event.preventDefault();
   let data, loading, running = false, armed = false, values, pending, saving;
-  let reconnectVersion = null, reconnecting = false, prepared = false, resumeReady = false;
+  let reconnectVersion = null, reconnecting = false, resumeReady = false;
   let manual = false, stoppedInGame = false;
   const canUse = () => Boolean(data?.mock || data?.ready);
   const usesHandy = () => canUse() && (managed ? Boolean(data?.device && !manual) : enable.checked);
@@ -64,10 +64,10 @@ export function handyPanel(api, {session, stop, onLimit, onMode, managed = false
     option.hidden = !session || managed || !canUse() || running;
     modeButton.hidden = !session || !managed || running || !data?.device;
     modeButton.textContent = manual ? 'Использовать Handy' : 'Играть вручную';
-    stopButton.hidden = !running || !(armed || prepared || resumeReady);
+    stopButton.hidden = !running || !(armed || resumeReady);
     const stopLabel = armed ? 'Стоп Handy' : 'Отключить Handy';
     if (stopButton.textContent !== stopLabel) stopButton.textContent = stopLabel;
-    const canRestore = !managed || !(armed || prepared || resumeReady || stoppedInGame);
+    const canRestore = !managed || !(armed || resumeReady || stoppedInGame);
     reconnectButton.hidden = running ? !data?.cloud || reconnectVersion === null || !canRestore
       : managed || !data?.can_reconnect;
   }
@@ -195,16 +195,13 @@ export function handyPanel(api, {session, stop, onLimit, onMode, managed = false
     const latest = scope.game && expected ? await api('handy') : data;
     if (latest?.device?.id !== expected) throw Error('Выбранное устройство изменилось');
     const binding = expected ? {device:expected, connection:latest.connection_id} : {};
-    const current = await api('handy/cloud/reconnect', 'POST', {...scope, ...binding});
-    prepared = Boolean(scope.game);
-    return current;
+    return api('handy/cloud/reconnect', 'POST', {...scope, ...binding});
   }
 
   reconnectButton.onclick = async () => {
     if (reconnecting || (running && reconnectVersion === null)) return;
     const scope = running ? {...session(), version: reconnectVersion} : {};
     reconnecting = true;
-    prepared = false;
     reconnectButton.disabled = controls.disabled = cloudFields.disabled = true;
     connection.textContent = 'Проверяем Handy Cloud…';
     status.textContent = '';
@@ -233,7 +230,7 @@ export function handyPanel(api, {session, stop, onLimit, onMode, managed = false
     stopButton.disabled = true;
     try {
       await stop();
-      prepared = resumeReady = false;
+      resumeReady = false;
       stoppedInGame = true;
       renderMode();
       status.textContent = data?.cloud ? '' : 'Handy остановлен';
@@ -252,7 +249,7 @@ export function handyPanel(api, {session, stop, onLimit, onMode, managed = false
   }
 
   return {form, load, confirmedOptions, pendingSave: () => saving,
-    reconnectPending: () => reconnecting, preparedToResume: () => prepared,
+    reconnectPending: () => reconnecting,
     startOptions, usesHandy, expectsDevice: () => managed && Boolean(data?.device && !manual),
     updateGame(isRunning, isArmed, message, reach, version, canResume) {
       running = isRunning;
@@ -260,7 +257,6 @@ export function handyPanel(api, {session, stop, onLimit, onMode, managed = false
       reconnectVersion = version;
       resumeReady = canResume;
       if (!running) stoppedInGame = false;
-      if (reconnectVersion === null) prepared = false;
       if (!reconnecting && data?.cloud && message && connection.textContent !== message) {
         connection.textContent = message;
       }

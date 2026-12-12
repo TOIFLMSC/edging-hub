@@ -31,6 +31,14 @@ export class ServerClock {
     return delay<=maxRoundTrip ? delay : null;
   }
 
+  inputEstimate(at) {
+    const probe=this.lastProbe;
+    if (!probe || probe.rtt===null || !Number.isFinite(at) ||
+        Math.abs(at-probe.received)>=clockSampleLifetime) return null;
+    const midpoint=(probe.sent+probe.received)/2;
+    return {at:probe.server+(at-midpoint)/1000,uncertainty_ms:probe.rtt/2};
+  }
+
   frameAge(sent, now) {
     if (this.offset===null || !Number.isFinite(sent)) return null;
     return Math.max(0,now/1000+this.offset-sent);

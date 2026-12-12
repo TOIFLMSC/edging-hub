@@ -2,6 +2,7 @@ import argparse
 from ipaddress import ip_address
 import json
 import os
+import sys
 import threading
 import time
 import webbrowser
@@ -14,6 +15,7 @@ import uvicorn
 from .account_app import create_account_app
 from .account_handy import read_handy_credential
 from .accounts import Accounts
+from .civet.winrt import BleakTransport
 
 
 def running(url):
@@ -58,10 +60,11 @@ def main():
                 return
             time.sleep(0.1)
 
+    civet = BleakTransport() if sys.platform == "win32" and not os.getenv("PULL_CD_REVISION") else None
     accounts = (Accounts(args.data_dir) if os.getenv("PULL_CD_REVISION") is not None
                 else Accounts.prepare(args.data_dir))
     app = create_account_app(accounts, installation_key=read_handy_credential(args.handy_credential_file),
-                             public_origin=args.public_origin)
+                             public_origin=args.public_origin, civet_transport=civet)
     if not args.no_browser:
         threading.Thread(target=open_when_ready, daemon=True).start()
     uvicorn.run(app, host=str(args.bind), port=args.port, forwarded_allow_ips=str(args.trusted_proxy))

@@ -63,6 +63,13 @@ class Store:
                 db.execute("INSERT INTO pending_reads SELECT account,peer,0,message FROM old_reads")
                 db.execute("DROP TABLE old_reads")
             db.execute("CREATE TABLE IF NOT EXISTS media_plans (id TEXT PRIMARY KEY, data TEXT NOT NULL)")
+            db.execute("""CREATE TABLE IF NOT EXISTS civet_preferences (
+                id INTEGER PRIMARY KEY CHECK(id=1), recording INTEGER NOT NULL CHECK(recording IN (0,1)))""")
+            # Move the legacy preference without changing the settings JSON read by older builds.
+            db.execute("""INSERT OR IGNORE INTO civet_preferences SELECT 1, json_extract(data, '$.civet_recording')
+                FROM settings WHERE json_type(data, '$.civet_recording') IN ('true','false')""")
+            db.execute("""UPDATE settings SET data=json_remove(data, '$.civet_recording')
+                WHERE json_type(data, '$.civet_recording') IS NOT NULL""")
             db.execute("PRAGMA user_version=6")
 
     def media_plan(self, key, value=None):
@@ -172,15 +179,19 @@ class Store:
             plan, state = map(json.loads, row)
             events = [json.loads(data) for (data,) in db.execute(
                 "SELECT data FROM game_events WHERE game=? ORDER BY seq", (key,))]
-            return state | {"targets": plan["targets"], "nominal": plan["nominal"], "journal": events}
+            result = state | {"targets": plan["targets"], "nominal": plan["nominal"], "journal": events}
+            if plan.get("civet_mode") == "service":
+                result["civet_mode"] = "service"
+            return result
 
     def history(self):
         with closing(self.connect()) as db:
             return [
                 {"id": key, "preset": name, "reason": reason, "elapsed": elapsed}
-                for key, name, reason, elapsed in db.execute("""
+                | ({"civet_mode": mode} if mode == "service" else {})
+                for key, name, reason, elapsed, mode in db.execute("""
                     SELECT id, json_extract(plan, '$.preset.name'), reason,
-                           json_extract(state, '$.elapsed')
+                           json_extract(state, '$.elapsed'), coalesce(json_extract(plan, '$.civet_mode'), 'battle')
                     FROM games WHERE reason IS NOT NULL ORDER BY rowid DESC
                 """)
             ]
@@ -212,8 +223,14 @@ class Store:
                 db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT data FROM settings WHERE id=1").fetchone()
             current = Settings.model_validate_json(row[0]) if row else Settings()
+            preference = db.execute("SELECT recording FROM civet_preferences WHERE id=1").fetchone()
+            if preference is not None:
+                current = current.model_copy(update={"civet_recording":bool(preference[0])})
             if value is not None:
                 current = current.model_copy(update={field: getattr(value, field) for field in value.model_fields_set})
+                if "civet_recording" in value.model_fields_set:
+                    db.execute("""INSERT INTO civet_preferences VALUES (1, ?)
+                        ON CONFLICT(id) DO UPDATE SET recording=excluded.recording""", (current.civet_recording,))
                 db.execute("INSERT INTO settings VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
-                           (current.model_dump_json(),))
+                           (current.model_dump_json(exclude={"civet_recording"}),))
             return current

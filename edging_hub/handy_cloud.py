@@ -573,6 +573,10 @@ class CloudHandy:
     def _stop_pending(self):
         return self.stopping or self.verifying or self.stream is not None or self.verify_at is not None
 
+    @property
+    def stop_confirmed(self):
+        return not self.unconfirmed and not self._stop_pending()
+
     async def wait_for_stop(self):
         # The worker may still need to fence an HSP command whose reply was lost.
         try:
