@@ -79,7 +79,8 @@ async function run() {
         choices++;
         return device;
       }},configurable:true});
-      globalThis.civetBluetoothFixture={writes,get choices(){return choices;},drop:()=>device.gatt.disconnect()};
+      globalThis.civetBluetoothFixture={writes,get choices(){return choices;},
+        stopSamples:()=>clearInterval(timer),drop:()=>device.gatt.disconnect()};
     });
     const pageErrors=[];
     page.on('pageerror',error=>pageErrors.push(error.message));
@@ -94,6 +95,61 @@ async function run() {
     const status=await (await page.request.get(url+'/api/civet')).json();
     assert.equal(status.battery,72);
     assert.equal(status.source,'web-bluetooth');
+    const graph=page.locator('#game-civet canvas');
+    const capture=page.getByLabel('Записывать давление Civet',{exact:true});
+    await graph.waitFor();
+    const {y:recordingY}=await capture.boundingBox();
+    let responses=0;
+    const delayPanel=async route=>{
+      const response=await route.fetch();
+      await new Promise(resolve=>setTimeout(resolve,240));
+      await route.fulfill({response});
+      responses++;
+    };
+    const unstablePanel=[];
+    await page.exposeFunction('trackCivetPanelChange',value=>unstablePanel.push(value));
+    await page.locator('#game-civet').evaluate(panel=>{
+      const graph=panel.querySelector('canvas'), status=panel.querySelector('[data-civet-status]');
+      const check=()=>{
+        if (graph.hidden || status.textContent!=='Поток активен') {
+          globalThis.trackCivetPanelChange({hidden:graph.hidden,status:status.textContent});
+        }
+      };
+      const observer=new globalThis.MutationObserver(check);
+      observer.observe(graph,{attributes:true,attributeFilter:['hidden']});
+      observer.observe(status,{childList:true});
+      globalThis.stopCivetPanelTracking=()=>observer.disconnect();
+    });
+    await page.route('**/api/civet',delayPanel);
+    await until(()=>responses>=4);
+    await page.evaluate(()=>globalThis.stopCivetPanelTracking());
+    await page.unroute('**/api/civet',delayPanel);
+    assert.deepEqual(unstablePanel,[],'Polling latency must not hide a healthy Civet stream');
+    let snapshotState, snapshotDelivered=false;
+    const {promise:releaseSnapshot,resolve:release}=Promise.withResolvers();
+    await page.route('**/api/civet',async route=>{
+      const response=await route.fetch();
+      snapshotState=(await response.json()).state;
+      await releaseSnapshot;
+      await route.fulfill({response});
+      snapshotDelivered=true;
+    },{times:1});
+    await until(()=>snapshotState!==undefined);
+    assert.equal(snapshotState,'streaming');
+    const expireSnapshot=new Promise(resolve=>setTimeout(resolve,1100));
+    await page.evaluate(()=>globalThis.civetBluetoothFixture.stopSamples());
+    await page.getByText('Нет актуального давления',{exact:true}).waitFor();
+    assert.ok(await graph.isVisible(),'The last trace should remain visible while stale');
+    assert.equal((await capture.boundingBox()).y,recordingY,'Recording controls must stay in place');
+    await expireSnapshot;
+    release();
+    await until(()=>snapshotDelivered);
+    const freshStatus=page.getByText('Поток активен',{exact:true});
+    assert.equal(await freshStatus.waitFor({timeout:200}).then(()=>true,()=>false),false,
+      'An expired streaming response must not restore the fresh status');
+    await button('Переподключить Civet').waitFor();
+    await button('Переподключить Civet').click();
+    await page.getByText('Поток активен',{exact:true}).waitFor();
     await page.getByLabel('Сервисная сессия Civet',{exact:true}).check();
     await until(async()=>(await page.request.get(url+'/api/civet/calibration/reference')).ok(),30000);
     const [saved]=await Promise.all([

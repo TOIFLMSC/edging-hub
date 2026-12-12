@@ -4,6 +4,8 @@ import {civetBluetooth} from './civet-bluetooth.js';
 
 const states={disconnected:'Не подключён',scanning:'Поиск…',connecting:'Подключение…',
   waiting:'Ожидание данных',streaming:'Поток активен',stale:'Нет актуального давления',error:'Ошибка подключения'};
+// This timeout covers panel status responses, not the live sensor or Handy safety deadline.
+const panelStatusTimeout=1000;
 
 export function civetPanel(api, button, getTicket, getGame, usesHandy, account) {
   const panel=el('section',undefined,'glass civet-panel');
@@ -33,6 +35,7 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account) 
   const blind=q('[data-civet-blind]');
   const connect=q('[data-connect]'), disconnect=q('[data-disconnect]'), scan=q('[data-scan]');
   let activeGame=false, busy=false, timer, expiry, epoch=0, available=false, current=null, observedAt=0;
+  let statusLatency=0;
   let selectedId='', browserMode=false;
   const bluetooth=civetBluetooth(account,getTicket);
   const use=q('[data-civet-use]');
@@ -64,7 +67,7 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account) 
   }
 
   function sampleAge(data) {
-    return data?.sample ? data.age_ms+performance.now()-observedAt : null;
+    return data?.sample ? data.age_ms+statusLatency+performance.now()-observedAt : null;
   }
 
   function sampleLabel(data) {
@@ -76,21 +79,27 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account) 
   }
 
   function staleReading(data) {
-    const last=sampleLabel(data);
     text(status,(data?.source==='simulator'?'Симулятор · ':'')+states.stale);
-    text(pressure,last?'Последний отсчёт: '+last:'');
-    renderGraph([]);
+    text(pressure,sampleLabel(data));
+    graph.classList.add('stale');
   }
 
   function render(data,{received=true,requestedAt=performance.now()}={}) {
     if (received) {
+      const now=performance.now();
+      if (requestedAt<observedAt) return;
+      if (now-requestedAt>=panelStatusTimeout) {
+        if (!current) staleReading(null);
+        return;
+      }
       current=data;
-      observedAt=requestedAt;
+      observedAt=now;
+      statusLatency=now-requestedAt;
     }
     clearTimeout(expiry);
     const connected=['waiting','streaming','stale'].includes(data.state);
-    const age=sampleAge(data);
-    const timely=connected && data.state!=='stale' && age!==null && age<500;
+    const timeUntilStatusExpires=panelStatusTimeout-(performance.now()-observedAt);
+    const timely=connected && data.state!=='stale' && data.sample && timeUntilStatusExpires>0;
     const fresh=timely && data.state==='streaming' && data.sample.quality==='fresh';
     text(status,(data.source==='simulator'?'Симулятор · ':'')+states[data.state]);
     text(pressure,timely?(fresh?'':'Диагностический отсчёт: ')+sampleLabel(data):'');
@@ -103,13 +112,18 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account) 
     q('[data-civet-blind-label]').hidden=!service.checked || activeGame;
     use.disabled=activeGame || service.checked;
     calibration.update(connected,activeGame,service.checked);
-    scan.hidden=connected && !(browserMode && data.state==='stale');
-    text(scan,browserMode ? data.state==='stale'?'Переподключить Civet':'Подключить Civet по Bluetooth' : 'Найти Civet');
+    const reconnecting=browserMode && data.state==='stale';
+    scan.hidden=connected && !reconnecting;
+    text(scan,reconnecting ? 'Переподключить' : browserMode ? 'Подключить Civet по Bluetooth' : 'Найти Civet');
+    if (reconnecting) scan.setAttribute('aria-label','Переподключить Civet');
+    else scan.removeAttribute('aria-label');
     select.hidden=connect.hidden=browserMode || connected || select.options.length<2;
     disconnect.hidden=!connected && !(browserMode && bluetooth.expectedLink);
-    renderGraph(fresh ? data.samples : []);
-    if (timely) expiry=setTimeout(()=>staleReading(data),Math.max(0,500-age));
-    else if (connected && age!==null && age>=500) staleReading(data);
+    if (fresh) renderGraph(data.samples);
+    else if (!connected) renderGraph([]);
+    graph.classList.toggle('stale',!fresh);
+    if (timely && !panel.hidden) expiry=setTimeout(()=>staleReading(data),timeUntilStatusExpires);
+    else if (connected && (data.state==='stale' || timeUntilStatusExpires<=0)) staleReading(data);
   }
 
   async function refresh(revision) {
@@ -134,7 +148,10 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account) 
     ++epoch;
     clearTimeout(timer);
     clearTimeout(expiry);
-    if (open) refresh(epoch);
+    if (open) {
+      if (current) render(current,{received:false});
+      refresh(epoch);
+    }
   }
   async function act(fn) {
     if (busy) return;
@@ -170,9 +187,8 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account) 
     connect.disabled=!selectedId || busy;
   };
   connect.onclick=()=>act(async()=> {
-    const requestedAt=performance.now();
     const data=await api('civet/connect','POST',{...auth(),device_id:select.value});
-    render(data,{requestedAt});
+    render(data);
     text(error,data.error ?? '');
   });
   disconnect.onclick=()=>act(async()=>{

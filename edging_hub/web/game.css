@@ -139,6 +139,7 @@
   max-height:calc(100% - 100px);overflow:auto;padding:12px;background:#202620f5;
 }
 .civet-panel canvas {width:100%;display:block}
+.civet-panel canvas.stale {opacity:.45}
 .civet-panel .civet-actions {display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
 .civet-panel small:not(:empty) {display:block;margin-top:8px}
 .civet-readout {display:grid;gap:2px;overflow-wrap:anywhere}
