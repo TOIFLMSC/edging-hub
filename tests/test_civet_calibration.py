@@ -3,7 +3,7 @@ import asyncio
 import pytest
 
 from edging_hub.civet.calibration import Calibration, CompareRequest, ProfileDraft, Setup, score
-from edging_hub.civet.detectors import Parameters
+from edging_hub.civet.detectors import SECOND, Parameters
 from edging_hub.civet.late import late_review
 from edging_hub.civet.recordings import CivetRecordings
 
@@ -29,6 +29,43 @@ def test_replay_uses_same_timestamp_for_both_detectors_and_excludes_other_purpos
     gap = {'kind':'gap','received_ns':1_300_000_000}
     failed = score(trace()[:3]+[gap]+trace()[3:],p,'edge')['fast']
     assert failed['unassessable'] == 1 and failed['timely'] == 0
+
+
+@pytest.mark.parametrize('manual_at,expected',[(8.1,'timely'),(7.5,'miss')])
+def test_local_replay_scores_only_decisions_before_confirmation(manual_at,expected):
+    rows=[dict(kind='game_state',received_ns=0,phase='countdown')]
+    for i in range(84):
+        if i==68:
+            rows.append(dict(kind='game_state',received_ns=i*100_000_000,phase='edge_ready'))
+        if i==round(manual_at*10):
+            rows.append(dict(kind='manual',received_ns=i*100_000_000,phase='edge_ready',
+                             action='confirm_edge',accepted=True,quality='streaming',baseline_matches=True,
+                             input_clock=dict(at=manual_at,uncertainty_ms=15)))
+            rows.append(dict(kind='game_state',received_ns=i*100_000_000,phase='edge_hold'))
+        rows.append(dict(kind='pressure',received_ns=i*100_000_000,local_seq=i,generation=1,quality='fresh',
+                         pressure_kpa=27+(.24 if i>=72 else 0)))
+    result=score(rows,Parameters(baseline_kpa=10),'edge')['local']
+    assert result['pairs'][0]['status']==expected
+
+
+def test_local_profile_is_scoped_to_edge():
+    with pytest.raises(ValueError,match='подтверждения Edge'):
+        ProfileDraft(setup=Setup(name='fixture'),parameters=Parameters(baseline_kpa=10),
+                     purpose='early',algorithm='local')
+
+
+@pytest.mark.parametrize('points',[1,60])
+def test_local_interference_counts_only_after_background_is_ready(points):
+    rows=[dict(kind='game_state',received_ns=0,phase='edge_ready',edge_context='edge'),
+          dict(kind='gap',received_ns=SECOND)]
+    for i in range(points):
+        rows.append(dict(kind='pressure',received_ns=SECOND+(i+1)*100_000_000,
+                         local_seq=i,generation=2,quality='fresh',baseline_matches=True,pressure_kpa=10))
+    rows.append(dict(kind='calibration_marker',received_ns=rows[-1]['received_ns']+10_000_000,
+                     **{'class':'movement'}))
+    results=score(rows,Parameters(baseline_kpa=10),'edge')
+    assert results['fast']['interference_contexts']==['edge']
+    assert results['local']['interference_contexts']==(['edge'] if points==60 else [])
 
 
 def test_profile_persistence_and_synthetic_data_cannot_grant_automatic_control(tmp_path):

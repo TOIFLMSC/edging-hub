@@ -11,15 +11,14 @@ from time import time
 from typing import Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .detectors import ALGORITHMS, SECOND, DetectorPair, Parameters
+from .detectors import ALGORITHMS, SECOND, Algorithm, DetectorPair, Parameters
 from .late import late_review
 from .recordings import decode_recording, encode
 from .stream import Sample
 
 Purpose = Literal["edge", "early"]
-Algorithm = Literal["fast", "peaks"]
 PHASES = {"edge": "edge_ready", "early": "play"}
 VERSION = 1
 
@@ -40,6 +39,12 @@ class ProfileDraft(BaseModel):
     parameters: Parameters
     algorithm: Algorithm = "fast"
     purpose: Purpose = "edge"
+
+    @model_validator(mode="after")
+    def local_edge_only(self):
+        if self.algorithm == "local" and self.purpose != "edge":
+            raise ValueError("Локальный фон доступен для подтверждения Edge")
+        return self
 
 
 class CompareRequest(BaseModel):
@@ -76,7 +81,7 @@ def replay(rows, configuration, purpose):
     reference_episodes = {}
     live_candidates = {}
     last_baseline_fresh = None
-    covered_artifacts = set()
+    covered_artifacts = {algorithm:set() for algorithm in ALGORITHMS}
     for row in rows:
         kind = row["kind"]
         now = row.get("received_ns")
@@ -86,7 +91,8 @@ def replay(rows, configuration, purpose):
                 if phase == eligible:
                     boundaries[interval]["end_ns"] = now
                 phase = next_phase
-                detector.reset()
+                detector.reset(clear_local=False)
+                detector.phase_changed(phase)
                 last_fresh = None
                 last_baseline_fresh = None
                 if phase == eligible:
@@ -133,7 +139,10 @@ def replay(rows, configuration, purpose):
         elif kind == "calibration_marker" and row.get("class") != "rest":
             noise.append((now-1_000_000_000, now+1_000_000_000))
             if phase == eligible and last_baseline_fresh is not None and 0 <= now-last_baseline_fresh < 500_000_000:
-                covered_artifacts.add(boundaries[interval]["context"])
+                context = boundaries[interval]["context"]
+                for algorithm, covered in covered_artifacts.items():
+                    if algorithm != "local" or detector.local.ready:
+                        covered.add(context)
         elif kind == "candidate":
             live_candidates[row["id"]] = row
         elif kind == "false_edge" and row.get("candidate_id") in live_candidates:
@@ -151,6 +160,8 @@ def score(rows, configuration, purpose, *, require_baseline=False):
 
     report = {}
     for algorithm in ALGORITHMS:
+        if purpose == "early" and algorithm == "local":
+            continue
         eligible = [c for c in candidates if c["algorithm"] == algorithm]
         pairs, used = [], set()
         examined = set()
@@ -206,7 +217,7 @@ def score(rows, configuration, purpose, *, require_baseline=False):
                              "median_lead_ms": median(leads) if leads else None,
                              "valid_seconds": covered_ns/SECOND,
                              "contexts":contexts,
-                             "interference_contexts":sorted(context for context in artifacts if context),
+                             "interference_contexts":sorted(context for context in artifacts[algorithm] if context),
                              **{s:sum(pair["status"] == s for pair in pairs)
                                 for s in ("timely","late","miss","unassessable")}}
     return report
@@ -222,7 +233,7 @@ def suggest(rows, parameters, purpose, base_algorithm):
     base = score(rows, parameters, purpose)
     old = base[base_algorithm]
     marks = old["timely"] + old["miss"] + old["late"]
-    if not marks:
+    if not marks or base_algorithm == "local":
         return base,None
     best = None
     for field, minimum in (("threshold_kpa",parameters.release_kpa+.01),("peak_sum_kpa",.05)):
@@ -454,7 +465,7 @@ class Calibration:
                 metrics, suggestion = await asyncio.to_thread(
                     suggest,rows,Parameters.model_validate(current["parameters"]),current["purpose"],current["algorithm"]
                 )
-                marks = sum(metrics["fast"][kind] for kind in ("timely","miss","late"))
+                marks = sum(metrics[current["algorithm"]][kind] for kind in ("timely","miss","late"))
                 if marks:
                     report = {"game_id":game,"status":"compared","metrics":metrics,"profile_id":current["id"],
                               "reason":"Для изменения допуска нужна отдельная контрольная выборка"}

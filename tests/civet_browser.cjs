@@ -81,7 +81,21 @@ async function check() {
     await button('Применить для новых сессий').click();
     await page.getByText('Профиль выбран для следующих сессий',{exact:true}).waitFor();
     await page.getByText('Параметры профиля',{exact:true}).click();
+    const algorithm=page.getByRole('combobox',{name:'Алгоритм'});
+    await algorithm.selectOption('local');
+    await page.getByLabel('Скорость подъёма, кПа/с',{exact:true}).fill('0.12');
+    const [localResponse]=await Promise.all([
+      page.waitForResponse(response=>response.url().endsWith('/api/civet/calibration/profiles')
+        && response.request().method()==='POST'),
+      button('Сохранить ревизию').click(),
+    ]);
+    assert.ok(localResponse.ok(),await localResponse.text());
+    const localProfile=await localResponse.json();
+    assert.equal(localProfile.algorithm,'local');
+    assert.equal(localProfile.parameters.local_speed_kpa_s,.12);
+    await page.getByLabel('Скорость подъёма, кПа/с',{exact:true}).fill('');
     await page.getByRole('combobox',{name:/^Назначение/}).selectOption('early');
+    assert.equal(await algorithm.evaluate(node=>node.value),'fast');
     await page.getByLabel('Верхний порог, кПа',{exact:true}).fill('1.31');
     assert.ok((await fixture('reference')).ok());
     const profileRoute='**/api/civet/calibration/profiles';

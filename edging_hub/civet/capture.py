@@ -297,6 +297,9 @@ class CivetCapture:
         signature["episode_id"] = self.episode_id if self.episode_anchored else None
         if state["phase"] == "edge_ready":
             signature["edge_context"] = edge_context
+        if self.live_phase != state["phase"]:
+            for detector in self.detectors.values():
+                detector.phase_changed(state["phase"])
         self.live_phase, self.live_window = state["phase"], window
         at = perf_counter_ns()
         if self.enabled and signature != self.snapshot:

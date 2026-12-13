@@ -2,6 +2,7 @@ import {el} from './editor.js';
 
 const prefix='civet/calibration/';
 const format=new Intl.NumberFormat('ru',{minimumFractionDigits:2,maximumFractionDigits:3});
+export const civetAlgorithmNames={fast:'Быстрый порог',peaks:'Накопитель пиков',local:'Локальный фон'};
 
 function labeled(title, input) {
   const label=el('label',undefined,'field');
@@ -15,6 +16,9 @@ const numeric=[
   ['hold_ms','Выдержка, мс',0,1],['recovery_ms','Восстановление, мс',250,1],
   ['peak_height_kpa','Высота пика, кПа',.20,.01],['peak_reversal_kpa','Спад для подтверждения, кПа',.08,.01],
   ['peak_tau_s','Затухание, с',2,.1],['peak_sum_kpa','Порог накопителя, кПа',.65,.01],
+  ['local_rise_kpa','Подъём над локальным фоном, кПа',.15,.01],
+  ['local_speed_kpa_s','Скорость подъёма, кПа/с',.10,.01],
+  ['local_hold_ms','Удержание подъёма, мс',300,1],
 ];
 
 export function civetCalibration(api,getTicket,getGame,usesHandy) {
@@ -39,7 +43,7 @@ export function civetCalibration(api,getTicket,getGame,usesHandy) {
   Object.assign(pumps,{type:'number',min:'0',max:'99',step:'1'});
   handy.type='checkbox';
   purpose.replaceChildren(new Option('Авто-Да','edge'),new Option('Ранний стоп','early'));
-  algorithm.replaceChildren(new Option('Быстрый порог','fast'),new Option('Накопитель пиков','peaks'));
+  algorithm.replaceChildren(...Object.entries(civetAlgorithmNames).map(([key,title])=>new Option(title,key)));
   form.append(labeled('Качки (если применимо)',pumps),labeled('Калибровка с Handy',handy),
     labeled('Назначение',purpose),labeled('Алгоритм',algorithm));
   for (const [key,title,initial,step] of numeric) {
@@ -48,6 +52,16 @@ export function civetCalibration(api,getTicket,getGame,usesHandy) {
     opts[key]=input;
     form.append(labeled(title,input));
   }
+  function updateAlgorithm() {
+    const local=algorithm.querySelector('option[value="local"]');
+    local.disabled=purpose.value!=='edge';
+    if (local.disabled && algorithm.value==='local') algorithm.value='fast';
+    for (const [key,input] of Object.entries(opts)) {
+      if (key.startsWith('local_')) input.parentElement.hidden=algorithm.value!=='local';
+    }
+  }
+  purpose.onchange=algorithm.onchange=updateAlgorithm;
+  updateAlgorithm();
   edit.append(form);
   const groups=el('details'), output=el('div');
   groups.append(el('summary','Сравнить полные записи'));
@@ -71,11 +85,12 @@ export function civetCalibration(api,getTicket,getGame,usesHandy) {
   function fill(item) {
     if (!item) return;
     for (const [key,input] of Object.entries(setup)) input.value=item.setup[key] ?? '';
-    for (const [key,input] of Object.entries(opts)) input.value=item.parameters[key];
+    for (const [key,,initial] of numeric) opts[key].value=item.parameters[key] ?? initial;
     pumps.value=item.setup.pumps ?? '';
     handy.checked=item.setup.with_handy;
     purpose.value=item.purpose;
     algorithm.value=item.algorithm;
+    updateAlgorithm();
   }
 
   const selectedProfile=()=>profiles.find(item=>item.id===profile.value);
@@ -108,7 +123,8 @@ export function civetCalibration(api,getTicket,getGame,usesHandy) {
     const parameters={};
     for (const [key,,initial] of numeric) {
       const input=opts[key];
-      if (measure && ['baseline_kpa','noise_kpa'].includes(key)) {
+      if (measure && ['baseline_kpa','noise_kpa'].includes(key)
+          || algorithm.value!=='local' && key.startsWith('local_')) {
         parameters[key]=initial;
         continue;
       }
@@ -171,7 +187,7 @@ export function civetCalibration(api,getTicket,getGame,usesHandy) {
       for (const record of records) {
         output.append(el('h4',record.game_id.slice(0,8)+' · '+({train:'Настройка',compare:'Сравнение',control:'Контроль'})[role]));
         for (const [name,r] of Object.entries(record.result)) {
-          output.append(el('p',(name==='fast'?'Порог':'Пики')+
+          output.append(el('p',civetAlgorithmNames[name]+
             ' · вовремя '+r.timely+' · поздно '+r.late+' · пропуски '+r.miss+' · ложные '+r.false+
             ' · без оценки '+r.unassessable));
         }
@@ -184,7 +200,7 @@ export function civetCalibration(api,getTicket,getGame,usesHandy) {
     }
   }
 
-  groups.append(action('Обновить записи',loadSessions),action('Сравнить два детектора',async()=>{
+  groups.append(action('Обновить записи',loadSessions),action('Сравнить детекторы',async()=>{
     if (!profile.value) throw Error('Выберите ревизию Civet');
     const roles=Object.fromEntries(Object.entries(selectors).map(([key,list])=>
       [key,Array.from(list.selectedOptions,option=>option.value)]));
@@ -277,9 +293,11 @@ function replayChart(record) {
     if (i) c.lineTo(x(at),height); else c.moveTo(x(at),height);
   }
   c.stroke();
+  const tracks={fast:['#f2b26f',4],peaks:['#9cbbff',11],local:['#ff9bb5',18]};
   for (const [algorithm,report] of Object.entries(record.result)) {
-    c.fillStyle=algorithm==='fast'?'#f2b26f':'#9cbbff';
-    for (const point of report.decisions) c.fillRect(x(point.at_ns),algorithm==='fast'?4:11,2,7);
+    const [color,y]=tracks[algorithm];
+    c.fillStyle=color;
+    for (const point of report.decisions) c.fillRect(x(point.at_ns),y,2,7);
   }
   c.fillStyle='#f8e9b4';
   for (const mark of record.result.fast.pairs) c.fillRect(x(mark.at_ns),87,2,10);

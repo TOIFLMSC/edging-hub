@@ -1,4 +1,5 @@
 import {el} from './editor.js';
+import {civetAlgorithmNames} from './civet-calibration.js';
 
 const labels={edge:'Edge',ruin:'Ruin',full:'Full'};
 const choices=[['','Без отметки'],['ruin','Ruin'],['full','Full'],['none','Исхода не было']];
@@ -41,7 +42,7 @@ export function civetJournal(game, api, {incomplete=false}={}) {
       section.append(el('h3','Пересчёт Civet'),el('p',report.reason));
       if (report.metrics) {
         for (const [variant,result] of Object.entries(report.metrics)) {
-          section.append(el('p',(variant==='fast'?'Быстрый порог':'Накопитель пиков')+
+          section.append(el('p',civetAlgorithmNames[variant]+
             ' · вовремя '+result.timely+' · пропуски '+result.miss+' · ложные '+result.false));
         }
       }
