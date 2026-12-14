@@ -43,14 +43,18 @@ export class BrowserMetronome {
     this.volume=.65;
     this.pending=new Map();
     this.played=-1;
+    this.retryAt=0;
+    this.closed=false;
   }
 
   get ready() {return this.context?.state==='running';}
 
   async arm() {
+    if (this.closed) return false;
     let context=this.context;
     try {
-      if (!context) {
+      if (!context || context.state==='closed') {
+        this.silence();
         context=this.createContext();
         const output=context.createGain();
         output.connect(context.destination);
@@ -65,6 +69,12 @@ export class BrowserMetronome {
         this.output=output;
         this.click=click;
         this.context=context;
+        context.addEventListener?.('statechange',()=>{
+          if (context!==this.context || this.closed) return;
+          console.debug('Metronome audio:',context.state);
+          if (!this.ready) this.silence();
+          else this.recovery=null;
+        });
       }
       if (!this.ready) await context.resume();
       return this.ready;
@@ -72,6 +82,17 @@ export class BrowserMetronome {
       if (context && !this.context) await context.close().catch(()=>{});
       return false;
     }
+  }
+
+  async recover(now) {
+    if (this.closed || !['suspended','interrupted'].includes(this.context?.state) ||
+        this.recovery || now<this.retryAt) return;
+    this.silence();
+    this.retryAt=now+1000;
+    const recovery=this.arm();
+    this.recovery=recovery;
+    await recovery;
+    if (this.recovery===recovery) this.recovery=null;
   }
 
   level(value) {
@@ -119,6 +140,7 @@ export class BrowserMetronome {
   }
 
   close() {
+    this.closed=true;
     this.silence(true);
     this.context?.close().catch(()=>{});
   }
