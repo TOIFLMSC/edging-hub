@@ -132,14 +132,15 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
       <a class="glass" data-telegram-link target="_blank" rel="noopener noreferrer" hidden>Открыть в Telegram</a>
       <small class="glass" data-repost-status role="status" hidden></small>
       <button data-retry-media hidden>Включить видео</button>
+      <button type="button" data-telegram-audio hidden>Включить звук видео</button>
+      <button type="button" data-sound hidden>Включить метроном</button>
       <button type="button" data-open-mixer aria-expanded="false" aria-controls="game-mixer">Звук и медиа</button></div>
     <section id="game-mixer" class="glass mixer" aria-label="Звук и медиа" hidden>
         <div class="mixer-heading"><strong>Звук и медиа</strong><button type="button" data-close-mixer>Готово</button></div>
         <label>Метроном <input data-click type="range" min="0" max="100" value="65"></label>
         <label>Медиа <input data-volume type="range" min="0" max="100" value="70"></label>
         <label>Локальное медиа <input data-file type="file" accept="image/*,video/*"></label>
-        <button data-telegram-media hidden>Вернуться к Telegram</button>
-        <button type="button" data-sound hidden>Включить метроном</button></section>
+        <button data-telegram-media hidden>Вернуться к Telegram</button></section>
     </div>
     <div class="edge-countdown glass" data-edge-countdown hidden>
       <span>Приготовься к эджингу</span><strong></strong>
@@ -198,7 +199,7 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
   const mixer=q('.mixer'), mixerButton=q('[data-open-mixer]'), mixerClose=q('[data-close-mixer]');
   const soundButton=q('[data-sound]'), sound=new BrowserMetronome();
   const placeholder=q('[data-media-placeholder]'), preparing=q('[data-preparing]');
-  const telegram=new TelegramPlayer(stage,mediaStatus,mediaRetry,mediaLevel,gameElapsed,syncRepost,showBackdrop);
+  const telegram=new TelegramPlayer(stage,mediaStatus,q('[data-telegram-audio]'),mediaLevel,gameElapsed,syncRepost,showBackdrop);
   let socket, ticket, frame, state, beat, received=performance.now(), raf, retry, disposed=false;
   let serverClock=new ServerClock();
   let gameId, ownedGameId, localURL, busy=false, ending=false, sleeping=false;
@@ -578,9 +579,10 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
     const age=beatAge(now);
     const ticks=beatTicks(age);
     if (ticks && beat.moving && frame?.control && ticket && !pauseRequested && now-received<soundFrameLifetime*1000) {
+      if (document.visibilityState==='visible') sound.recover(now);
       sound.update(ticks,beatMoment(age).clock,now,Math.max(0,(beat.delay ?? 0)-age),horizon);
     } else sound.silence(!ticks);
-    soundButton.hidden=sound.ready;
+    soundButton.hidden=!frame?.control || !state || state.phase==='finished' || sound.ready || sound.volume===0;
   }
 
   function draw(now=performance.now()) {

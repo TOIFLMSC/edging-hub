@@ -187,7 +187,8 @@ def test_prefetch_skips_overlong_probe_and_never_downloads_oversized_file(tmp_pa
         await asyncio.gather(*list(cache.tasks.values()), return_exceptions=True)
         assert [message for action, _, message in tg.calls if action == 'download'] == [22, 24]
         assert buffer.select().item.id == 24
-        assert 'лимит длительности' in buffer.status()['message']
+        assert 'лимит длительности' in buffer.status(launch=True)['message']
+        assert buffer.status()['message'] is None
         assert not list(cache.directory.glob('*.part'))
 
     asyncio.run(verify())

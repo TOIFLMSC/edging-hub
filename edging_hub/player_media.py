@@ -284,8 +284,15 @@ def player_media_router(live, telegram, delivery, buffer):
     @router.post("/defer")
     async def defer(request: Request):
         async with lock:
-            matches(current(request))
-            buffer.defer()
+            offer = matches(current(request))
+            if offer.shown_at is not None:
+                raise HTTPException(409, "Показ уже подтверждается")
+            try:
+                # A browser-side failure should not keep the head of this source
+                # blocked. Skipping updates the plan without recording a display.
+                buffer.skip()
+            except sqlite3.OperationalError as exc:
+                raise HTTPException(503, "Хранилище временно недоступно") from exc
             return Response(status_code=204)
 
     @router.post("/shown")
