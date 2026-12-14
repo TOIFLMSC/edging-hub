@@ -263,7 +263,7 @@ export class TelegramPlayer {
     const transfer=new AbortController();
     const cancel=()=>transfer.abort();
     run.signal.addEventListener('abort',cancel,{once:true});
-    let token, timer;
+    let token, timer, readingBody=false;
     const expectData=()=>{
       clearTimeout(timer);
       timer=setTimeout(cancel,transferIdleWait);
@@ -297,7 +297,9 @@ export class TelegramPlayer {
           stream.enqueue(chunk);
         }
       }));
+      readingBody=true;
       const blob=await new Response(monitored,{headers:response.headers}).blob();
+      readingBody=false;
       clearTimeout(timer);
       if (!this.active(run)) return;
       const isVideo=kind==='video' || (kind==='gif' && blob.type.startsWith('video/'));
@@ -343,8 +345,9 @@ export class TelegramPlayer {
       }
     } catch(error) {
       if (this.active(run)) {
-        if (transfer.signal.aborted && token) {
-          await this.rejectOffer(run,token,target,'Файл слишком долго загружается. Ищем следующее медиа…');
+        if (readingBody) {
+          const message=transfer.signal.aborted ? 'Файл слишком долго загружается.' : 'Загрузка файла прервалась.';
+          await this.rejectOffer(run,token,target,message+' Ищем следующее медиа…');
           return;
         }
         this.announce(this.waitMessage(error));
@@ -435,8 +438,17 @@ export class TelegramPlayer {
       },videoProgressWait);
     };
     let position=node.currentTime;
+    const retryPaint=()=>{
+      if (current() && item.framePresented && item.started===null && node.readyState>=2) this.paint(item);
+    };
+    node.addEventListener('playing',retryPaint,{signal});
     node.addEventListener('timeupdate',()=>{
-      if (!current() || !item.framePresented || node.currentTime===position) return;
+      if (!current() || !item.framePresented) return;
+      if (item.started===null) {
+        retryPaint();
+        return;
+      }
+      if (node.currentTime===position) return;
       position=node.currentTime;
       watchProgress();
     },{signal});

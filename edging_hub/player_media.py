@@ -215,6 +215,12 @@ def player_media_router(live, telegram, delivery, buffer):
             if offer.duration > queue.settings.video_limit:
                 raise HTTPException(404, "Видео превышает лимит длительности")
 
+    def skip_in_plan():
+        try:
+            buffer.skip()
+        except sqlite3.OperationalError as exc:
+            raise HTTPException(503, "Хранилище временно недоступно") from exc
+
     async def media_file(request, offer):
         async with lock:
             current(request)
@@ -247,7 +253,7 @@ def player_media_router(live, telegram, delivery, buffer):
             async with lock:
                 current(request)
                 if buffer.queue.offer is offer:
-                    buffer.defer()
+                    skip_in_plan()
             return None
 
     @router.post("/ready")
@@ -287,12 +293,9 @@ def player_media_router(live, telegram, delivery, buffer):
             offer = matches(current(request))
             if offer.shown_at is not None:
                 raise HTTPException(409, "Показ уже подтверждается")
-            try:
-                # A browser-side failure should not keep the head of this source
-                # blocked. Skipping updates the plan without recording a display.
-                buffer.skip()
-            except sqlite3.OperationalError as exc:
-                raise HTTPException(503, "Хранилище временно недоступно") from exc
+            # A browser-side failure should not keep the head of this source
+            # blocked. Skipping updates the plan without recording a display.
+            skip_in_plan()
             return Response(status_code=204)
 
     @router.post("/shown")

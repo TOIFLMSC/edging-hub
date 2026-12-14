@@ -579,10 +579,11 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
     const age=beatAge(now);
     const ticks=beatTicks(age);
     if (ticks && beat.moving && frame?.control && ticket && !pauseRequested && now-received<soundFrameLifetime*1000) {
-      if (document.visibilityState==='visible') sound.recover(now);
+      if (document.visibilityState==='visible' && !frame.handy_armed) sound.recover(now);
       sound.update(ticks,beatMoment(age).clock,now,Math.max(0,(beat.delay ?? 0)-age),horizon);
     } else sound.silence(!ticks);
-    soundButton.hidden=!frame?.control || !state || state.phase==='finished' || sound.ready || sound.volume===0;
+    soundButton.hidden=!frame?.control || frame.handy_armed || !state || state.phase==='finished' ||
+      sound.ready || sound.volume===0;
   }
 
   function draw(now=performance.now()) {

@@ -8,7 +8,7 @@ const assert=require('node:assert/strict');
 const delay=ms=>new Promise(done=>setTimeout(done,ms));
 const python=process.platform==='win32'?'.venv/Scripts/python.exe':'.venv/bin/python';
 
-async function start(profile,overrides,slowHistory=false) {
+async function start(profile,overrides,slowHistory=false,invalidGif=false) {
   const listener=createServer();
   await new Promise(done=>listener.listen(0,'127.0.0.1',done));
   const port=listener.address().port;
@@ -17,6 +17,7 @@ async function start(profile,overrides,slowHistory=false) {
   const args=['tests/telegram_fixture.py',profile,String(port),'benchmark'];
   if (overrides) args.push('overrides');
   if (slowHistory) args.push('slow-history');
+  if (invalidGif) args.push('invalid-gif');
   const processHandle=spawn(python,args,{
     windowsHide:true,stdio:'inherit',env:{...process.env,PYTHONPATH:process.cwd()}
   });
@@ -466,7 +467,7 @@ async function checkNavigation(browser,profile) {
 }
 
 async function checkTabletPlayback(browser,profile) {
-  const service=await start(profile);
+  const service=await start(profile,false,false,true);
   const page=await browser.newPage({viewport:{width:1024,height:768},hasTouch:true,isMobile:true});
   const errors=[];
   page.on('pageerror',error=>errors.push(error.message));
@@ -491,11 +492,28 @@ async function checkTabletPlayback(browser,profile) {
       const requestFrame=video.requestVideoFrameCallback;
       video.requestVideoFrameCallback=function(callback) {
         return requestFrame.call(this,(...args)=>{
-          if (this.dataset.testVideo!=='1') callback(...args);
+          if (this.dataset.testVideo==='1') return;
+          if (this.dataset.testVideo==='2') {
+            Object.defineProperty(this,'readyState',{configurable:true,value:1});
+            globalThis.setTimeout(()=>delete this.readyState,120);
+          }
+          callback(...args);
         });
       };
       let videos=0;
       globalThis.tabletAttempts=[];
+      const fetch=globalThis.fetch.bind(globalThis);
+      let gifOffers=0, brokenOffer;
+      globalThis.fetch=async (path,options)=>{
+        const response=await fetch(path,options);
+        if (path!=='/api/telegram/next' || response.headers.get('X-Media-Kind')!=='gif') return response;
+        const offer=response.headers.get('X-Offer');
+        if (++gifOffers===2) brokenOffer=offer;
+        if (offer!==brokenOffer) return response;
+        await response.body.cancel();
+        const body=new globalThis.ReadableStream({start(controller){controller.error(new TypeError('Transfer lost'));}});
+        return new globalThis.Response(body,{headers:response.headers});
+      };
       video.play=function() {
         if (this.dataset.telegramKind!=='video') return play.call(this);
         if (!this.dataset.testVideo) this.dataset.testVideo=String(++videos);
@@ -527,6 +545,12 @@ async function checkTabletPlayback(browser,profile) {
       [[1,false],[1,true],[2,false],[2,true]]);
     assert.ok(calls(profile,'read').includes(16));
     assert.equal(calls(profile,'read').includes(15),false);
+    assert.ok(calls(profile,'read').includes(18));
+    assert.equal(calls(profile,'read').includes(17),false);
+    assert.ok(calls(profile,'download').includes(11));
+    assert.equal(calls(profile,'read').includes(11),false);
+    for (let attempt=0; attempt<25 && !calls(profile,'read').includes(19); attempt++) await delay(80);
+    assert.ok(calls(profile,'read').includes(19));
     assert.deepEqual(errors,[]);
     console.log('PASS Chrome tablet playback: muted autoplay, stalled video skipped, next media shown and audio recovered.');
   } finally {
