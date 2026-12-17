@@ -6,7 +6,7 @@
   "scripts": {
     "lint": "eslint --max-warnings=0 edging_hub/web tests/*.cjs eslint.config.mjs",
     "test:audio-browser": "node --test tests/browser_metronome.test.cjs",
-    "test:browser": "node tests/accounts_browser.cjs && node tests/stage_one_browser.cjs && node tests/telegram_browser.cjs && node tests/ruin_browser.cjs && node tests/telegram_media_browser.cjs && node tests/ux_browser.cjs"
+    "test:browser": "node tests/accounts_browser.cjs && node tests/stage_one_browser.cjs && node tests/telegram_browser.cjs && node tests/ruin_browser.cjs && node tests/telegram_media_browser.cjs && node tests/ux_browser.cjs && node tests/civet_browser.cjs && node tests/civet_web_browser.cjs"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",

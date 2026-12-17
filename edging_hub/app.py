@@ -4,7 +4,7 @@ import os
 import sqlite3
 from collections import OrderedDict
 from contextlib import asynccontextmanager, suppress
-from time import perf_counter
+from time import perf_counter, perf_counter_ns
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -16,6 +16,9 @@ from starlette.routing import Route
 
 from .account_handy import ConnectionKey, DeviceEdit
 from .cache import MIB, MediaCache
+from .civet.browser import BrowserTransport
+from .civet.capture import CivetCapture
+from .civet_routes import civet_router
 from .deployment import game_start
 from .duration import estimate_duration
 from .handy import StrokeEdit
@@ -56,11 +59,12 @@ class HandyReconnectRequest(BaseModel):
 
 
 def create_app(path: Path, *, telegram=None, handy_output=None, handy_cloud=None,
-               deployment_root=None, handy_keys=None, public_origin=None) -> FastAPI:
+               deployment_root=None, handy_keys=None, public_origin=None, civet_transport=None) -> FastAPI:
     public_origin = public_https_origin(public_origin)
     revision = os.getenv('PULL_CD_REVISION')
     store = Store(path, create=revision is None)
-    live = LiveGame(store, handy_output=handy_output, handy_cloud=handy_cloud)
+    civet = CivetCapture(path.with_name(path.stem + ".civet.sqlite3"), civet_transport) if civet_transport else None
+    live = LiveGame(store, handy_output=handy_output, handy_cloud=handy_cloud, civet=civet)
     telegram = telegram if telegram is not None else Telegram(path.parent)
     delivery = ReadDelivery(store, telegram)
     cache_budget = store.settings().media_cache_mib * MIB
@@ -76,8 +80,20 @@ def create_app(path: Path, *, telegram=None, handy_output=None, handy_cloud=None
 
         async def drive():
             while True:
+                if civet is not None:
+                    civet.stream.poll()
                 live.tick()
                 await asyncio.sleep(.025)
+        civet_stop = asyncio.Event()
+        if civet is not None:
+            await civet.log.open()
+            await civet.calibration.open()
+        civet_writer = asyncio.create_task(civet.log.run(civet_stop)) if civet is not None else None
+        async def civet_reports():
+            while not civet_stop.is_set():
+                await civet.calibration.process()
+                await asyncio.sleep(.3)
+        reports = asyncio.create_task(civet_reports()) if civet is not None else None
         driver = asyncio.create_task(drive())
         reads = asyncio.create_task(delivery.run())
         downloads = asyncio.create_task(buffer.run(live))
@@ -94,13 +110,29 @@ def create_app(path: Path, *, telegram=None, handy_output=None, handy_cloud=None
             try:
                 await asyncio.gather(driver, reads, downloads, *([motor] if motor else []), return_exceptions=True)
             finally:
-                await telegram.close()
+                try:
+                    if civet is not None:
+                        await civet.stream.close()
+                        if civet.log.active is not None:
+                            civet.log.finish(civet.log.active.game_id, perf_counter_ns(), "interrupted")
+                        civet_stop.set()
+                        await civet_writer
+                        await reports
+                        await civet.log.flush()
+                finally:
+                    await telegram.close()
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.live = live
     app.add_middleware(WebOrigin, public_origin=public_origin)
     app.include_router(telegram_router(telegram))
     app.include_router(player_media_router(live, telegram, delivery, buffer))
+    if civet is not None:
+        app.include_router(civet_router(civet, live, store))
+    if isinstance(civet_transport, BrowserTransport):
+        @app.websocket("/api/civet/ws")
+        async def civet_bluetooth(ws: WebSocket):
+            await civet_transport.serve(ws, civet, live)
 
     @app.exception_handler(TelegramError)
     async def telegram_error(request, exc):
@@ -159,7 +191,7 @@ def create_app(path: Path, *, telegram=None, handy_output=None, handy_cloud=None
             await ws.close(code=1008)
             return
         await ws.accept(subprotocol=ws.scope.get("account_protocol"))
-        ticket = live.connect()
+        ticket = live.connect(auth_active)
         receive = asyncio.create_task(ws.receive())
         try:
             await ws.send_json({"ticket":ticket, **live.view(ticket)})

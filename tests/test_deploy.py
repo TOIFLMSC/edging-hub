@@ -51,6 +51,10 @@ def test_snapshot_restores_profile_and_omits_cache(tmp_path):
         db.execute("INSERT INTO game_events VALUES ('run', 1, '{}')")
         db.execute("INSERT INTO shown_media VALUES ('1','2',3,NULL)")
         db.execute("INSERT INTO pending_reads VALUES ('1','2',0,3)")
+    with closing(sqlite3.connect(source / 'hub.civet.sqlite3')) as db, db:
+        db.execute('CREATE TABLE recording (id TEXT)')
+        db.execute('CREATE TABLE event (id TEXT)')
+        db.execute("INSERT INTO event VALUES ('fixture-event')")
     tg = source / 'telegram'
     tg.mkdir()
     (tg / 'application.json').write_text(json.dumps(dict(api_id=1, api_hash='fixture')))
@@ -68,6 +72,8 @@ def test_snapshot_restores_profile_and_omits_cache(tmp_path):
     with closing(sqlite3.connect(target / 'hub.sqlite3')) as db:
         for table in ('presets', 'games', 'game_events', 'shown_media', 'pending_reads'):
             assert db.execute(f'SELECT count(*) FROM {table}').fetchone() == (1,)
+    with closing(sqlite3.connect(target / 'hub.civet.sqlite3')) as db:
+        assert db.execute('SELECT id FROM event').fetchone() == ('fixture-event',)
     with closing(sqlite3.connect(target / 'telegram/user.session')) as db:
         assert db.execute('SELECT auth_key FROM sessions').fetchone() == (b'\xab',)
 
@@ -82,6 +88,7 @@ def test_snapshot_restores_profile_and_omits_cache(tmp_path):
     assert not (target / 'telegram/user.session').exists()
     assert not (target / 'telegram/application.json').exists()
     assert not (target / 'hub.sqlite3').exists()
+    assert not (target / 'hub.civet.sqlite3').exists()
 
 
 def test_snapshot_rejects_corrupt_database(tmp_path):
