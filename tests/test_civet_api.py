@@ -32,6 +32,13 @@ def test_live_service_recording_stops_only_for_owner_and_survives_restart(tmp_pa
                     'ui_protocol': GAME_UI_PROTOCOL, 'command_id': 'start', 'civet_mode': 'service'}
             game = client.post('/api/live', json=play).json()['id']
 
+            marker = {"ticket": owner_ticket, "game": game, "kind": "motion_stop",
+                      "input_clock": {"at": 1.25, "uncertainty_ms": 30}}
+            endpoint = "/api/civet/calibration/marker"
+            assert client.post(endpoint, json=marker | {"ticket": viewer_ticket}).status_code == 403
+            assert client.post(endpoint, json=marker | {"game": "different"}).status_code == 409
+            client.post(endpoint, json=marker).raise_for_status()
+
             async def pressure_and_disconnect():
                 transport.connection.notify(bytes.fromhex('d001000000000000e7ff00000000000000'))
                 transport.connection.drop()
@@ -53,6 +60,9 @@ def test_live_service_recording_stops_only_for_owner_and_survives_restart(tmp_pa
         meta, events = decode_recording(client.get(log_url + '/export').text)
         assert meta['game_id'] == game and meta['mode'] == 'service' and meta['status'] == 'complete'
         assert any(row.get('pressure_kpa') == -0.25 for row in events)
+        controls = [row for row in events if row['kind'] == 'motion_marker']
+        assert len(controls) == 1 and controls[0]['class'] == 'motion_stop'
+        assert controls[0]['input_clock'] == marker['input_clock']
         manual = [row for row in events if row['kind'] == 'manual']
         assert len(manual) == 1 and manual[0]['action'] == 'E' and manual[0]['accepted']
         assert manual[0]['quality'] == 'disconnected'

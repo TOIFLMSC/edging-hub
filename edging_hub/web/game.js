@@ -187,7 +187,7 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
   handy.form.hidden=true;
   stage.append(handy.form);
   const civet=civetPanel(api,q('[data-open-civet]'),()=>ticket,()=>gameId,handy.usesHandy,account);
-  const serviceMarks=civetMarkers(api,()=>ticket);
+  const serviceMarks=civetMarkers(api,()=>ticket,()=>gameId,at=>serverClock.inputEstimate(at));
   q('.bottom-left').append(serviceMarks);
   stage.append(civet.panel);
   q('[data-open-civet]').addEventListener('click',()=>showHandy(false));

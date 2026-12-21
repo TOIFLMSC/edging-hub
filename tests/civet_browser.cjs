@@ -62,6 +62,7 @@ async function check() {
     assert.equal(await marks.isVisible(),false);
     await page.getByLabel('Сервисная сессия Civet',{exact:true}).check();
     assert.equal(await page.getByLabel('Верхний порог, кПа',{exact:true}).isVisible(),false);
+    await page.getByText(/Wave v2 · Только запись/).waitFor();
     const [savedResponse]=await Promise.all([
       page.waitForResponse(response=>response.url().endsWith('/api/civet/calibration/profiles')
         && response.request().method()==='POST'),
@@ -165,6 +166,10 @@ async function check() {
     } finally {releaseRest();}
     await page.unrouteAll({behavior:'wait'});
     await marks.getByText('Записано: движение',{exact:true}).waitFor();
+    for (const name of ['Остановился','Продолжил']) {
+      await marks.getByRole('button',{name,exact:true}).click();
+      await marks.getByText('Записано: '+name.toLowerCase(),{exact:true}).waitFor();
+    }
     const edge=page.waitForRequest(request=>request.method()==='POST' && request.url().endsWith('/api/live')
       && request.postDataJSON()?.action==='E');
     await page.keyboard.press('e');
@@ -188,6 +193,8 @@ async function check() {
     assert.ok(rows.some(row=>row.kind==='calibration_marker' && row.class==='rest'));
     assert.ok(rows.some(row=>row.kind==='calibration_marker' && row.class==='movement'));
     assert.ok(rows.some(row=>row.kind==='recording_end'));
+    assert.ok(rows.some(row=>row.kind==='context' && row.observer==='wave_v2'));
+    assert.deepEqual(rows.filter(r=>r.kind==='motion_marker').map(r=>r.class),['motion_stop','motion_resume']);
     await page.goto(url);
     await button('Запустить').click();
     await button('Перейти в игру').click();

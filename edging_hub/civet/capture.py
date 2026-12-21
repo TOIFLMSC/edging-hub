@@ -8,6 +8,7 @@ from .detectors import DetectorPair, Parameters
 from .recordings import CivetRecordings
 from .refill import Refill
 from .stream import CivetStream, Sample
+from .wave_zone import ZoneDetector
 
 MANUAL_ACTIONS = {"E", "R", "O", "confirm_edge", "confirm_full", "confirm_ruin_active"}
 JOURNAL_FIELDS = {"kind", "time", "bpm", "event", "source", "reason", "seconds", "confirmation",
@@ -39,6 +40,7 @@ class CivetCapture:
         self.episode_id = None
         self.episode_anchored = False
         self.run = None
+        self.observer = None
         self.enabled = False
         self.pending = deque(maxlen=self.log.capacity)
         self.pending_truncated = False
@@ -89,7 +91,29 @@ class CivetCapture:
                 detector.reset()
         self.append(event)
         if event["kind"] == "pressure":
+            self.observe(event)
             self.evaluate(event)
+
+    def observe(self, event):
+        # Keep observing after the manual mark and outside eligible windows.
+        # Shadow events must never reach the candidate queue or calibration.
+        if self.observer is None or not self.enabled or self.live_phase == "paused":
+            return
+        sample = Sample(event["received_ns"], event["local_seq"], event["generation"],
+                        event["pressure_kpa"], event["quality"])
+        try:
+            zone = self.observer.update(sample)
+        except Exception:
+            # Losing the experiment must not interrupt raw capture or the game.
+            self.observer = None
+            self.append(dict(kind="wave_error", algorithm="wave_v2", received_ns=sample.received_ns))
+            return
+        if zone and zone.detected:
+            self.append(dict(kind="wave_observation", algorithm="wave_v2", received_ns=zone.at_ns,
+                             generation=sample.generation, local_seq=sample.local_seq, phase=self.live_phase,
+                             window=self.live_window, wave=zone.wave, smooth=zone.smooth,
+                             prominence=zone.prominence, lead=zone.lead, approach=zone.approach,
+                             roughness=zone.roughness, background_roughness=zone.background_roughness))
 
     def status(self, enabled):
         stream = self.stream.status()
@@ -109,6 +133,9 @@ class CivetCapture:
         self.pending.clear()
         self.pending_truncated = False
         self.disabled_before_attach = not enabled
+        self.observer = ZoneDetector() if mode == "service" else None
+        if self.observer is not None:
+            use = "record"
         self.run = Run(game_id, mode, at, parameters, blind, use, with_handy)
         self.refill = Refill()
         self.profiles = self.calibration.active.copy()
@@ -244,6 +271,7 @@ class CivetCapture:
             "profile_revision": self.profiles.get("edge", {}).get("id"), "parameters": run.parameters,
             "profiles": {key: profile["id"] for key,profile in self.profiles.items()},
             "blind": run.blind, "device": self.device, "with_handy":run.with_handy,
+            **({"observer": "wave_v2"} if self.observer is not None else {}),
         })
         if at > run.started_ns:
             reason = "recording_disabled" if self.disabled_before_attach else "awaiting_sensor"
@@ -256,6 +284,8 @@ class CivetCapture:
             self.log.append(self.pending.popleft())
 
     def append(self, row):
+        if self.observer is not None and row["kind"] in {"gap", "refill_recovered"}:
+            self.observer.reset()
         if not self.enabled or self.run is None:
             return
         if self.log.active is not None:
@@ -272,6 +302,8 @@ class CivetCapture:
         if self.run is None or self.enabled == enabled:
             return
         self.enabled = enabled
+        if self.observer is not None:
+            self.observer.reset()
         self.snapshot = None
         now = perf_counter_ns()
         if self.log.active is not None:
@@ -298,6 +330,8 @@ class CivetCapture:
         if state["phase"] == "edge_ready":
             signature["edge_context"] = edge_context
         if self.live_phase != state["phase"]:
+            if state["phase"] == "paused" and self.observer is not None:
+                self.observer.reset()
             for detector in self.detectors.values():
                 detector.phase_changed(state["phase"])
         self.live_phase, self.live_window = state["phase"], window
@@ -311,6 +345,7 @@ class CivetCapture:
             self.log.finish(current.game_id, at, state["reason"])
             self.pending.clear()
             self.run = None
+            self.observer = None
             self.refill = Refill()
 
     def transition(self, *, action, command, input_clock, phase, events, effects, received_ns):

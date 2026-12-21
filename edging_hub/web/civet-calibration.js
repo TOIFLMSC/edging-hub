@@ -247,7 +247,7 @@ export function civetCalibration(api,getTicket,getGame,usesHandy) {
   }};
 }
 
-export function civetMarkers(api,getTicket) {
+export function civetMarkers(api,getTicket,getGame,estimate) {
   const group=el('div',undefined,'civet-marks');
   group.hidden=true;
   group.setAttribute('role','group');
@@ -256,17 +256,18 @@ export function civetMarkers(api,getTicket) {
   status.setAttribute('role','status');
   let latestMark=0;
   for (const [kind,title,short] of [['rest','Покой'],['short','Короткий импульс','Короткий'],
-    ['long','Длинный импульс','Длинный'],['movement','Движение']]) {
+    ['long','Длинный импульс','Длинный'],['movement','Движение'],
+    ['motion_stop','Остановился'],['motion_resume','Продолжил']]) {
     const mark=el('button',short ?? title);
     mark.type='button';
     mark.setAttribute('aria-label',title);
-    mark.onclick=async()=>{
+    mark.onclick=async event=>{
       if (mark.getAttribute('aria-disabled')==='true') return;
       mark.setAttribute('aria-disabled','true');
       const sequence=++latestMark;
       status.textContent='Сохраняем метку…';
       try {
-        await api(prefix+'marker','POST',{ticket:getTicket(),kind});
+        await api(prefix+'marker','POST',{ticket:getTicket(),kind,game:getGame(),input_clock:estimate(event.timeStamp)});
         if (sequence===latestMark) status.textContent='Записано: '+title.toLowerCase();
       } catch(err) {status.textContent=title+' · '+err.message;}
       finally {mark.removeAttribute('aria-disabled');}

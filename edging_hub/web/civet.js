@@ -23,6 +23,7 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account) 
     </div>
     <label class="toggle" data-civet-recording-label hidden><input type="checkbox" data-civet-recording>Записывать давление Civet</label>
     <label class="toggle" data-civet-service-label hidden><input type="checkbox" data-civet-service disabled>Сервисная сессия Civet</label>
+    <small data-wave-info hidden>Wave v2 · Только запись. Edge подтверждаешь вручную.</small>
     <label class="toggle" data-civet-blind-label hidden><input type="checkbox" data-civet-blind>Слепой контрольный прогон</label>
     <label class="field" data-civet-mode-label><span>Режим Civet</span><select data-civet-use>
       <option value="record">Запись</option><option value="prompt">Подсказки</option>
@@ -111,6 +112,8 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account) 
     q('[data-civet-service-label]').hidden=!connected || activeGame || !recording.checked;
     q('[data-civet-blind-label]').hidden=!service.checked || activeGame;
     use.disabled=activeGame || service.checked;
+    q('[data-civet-mode-label]').hidden=service.checked;
+    q('[data-wave-info]').hidden=activeGame || !service.checked;
     calibration.update(connected,activeGame,service.checked);
     const reconnecting=browserMode && data.state==='stale';
     scan.hidden=connected && !reconnecting;

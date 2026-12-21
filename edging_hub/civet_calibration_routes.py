@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 from .civet.calibration import CompareRequest, ProfileDraft, reference
 from .civet.detectors import SECOND
 from .handy_cloud import HandyCloudError
+from .live import InputClock
 
 
 class Access(BaseModel):
@@ -14,7 +15,9 @@ class Access(BaseModel):
 
 
 class Marker(Access):
-    kind: Literal["rest","short","long","movement"]
+    kind: Literal["rest","short","long","movement","motion_stop","motion_resume"]
+    input_clock: InputClock | None = None
+    game: str | None = Field(default=None, max_length=100)
 
 
 class NewProfile(Access):
@@ -84,7 +87,13 @@ def calibration_router(capture, live, allow_device_change, read_log):
         allow_device_change(action.ticket)
         if not capture.run or capture.run.mode != "service" or not capture.enabled:
             raise HTTPException(409,"Начните сервисную сессию с записью Civet")
-        capture.append({"kind":"calibration_marker","received_ns":stream.clock(),"class":action.kind})
+        if action.game is not None and action.game != capture.run.game_id:
+            raise HTTPException(409, "Сессия сменилась")
+        # Motion controls are annotations only, not evidence for an automation audit.
+        control = action.kind in {"motion_stop", "motion_resume"}
+        capture.append({"kind":"motion_marker" if control else "calibration_marker",
+                        "received_ns":stream.clock(), "class":action.kind,
+                        "input_clock":action.input_clock.model_dump() if action.input_clock else None})
         return {"marked":action.kind}
 
     @routes.get("/profiles")

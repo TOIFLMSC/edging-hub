@@ -565,7 +565,7 @@ class LiveGame:
                                  parameters={"preset": parameters, "revision": revision, "max_bpm": cap},
                                  enabled=recording, blind=cmd.civet_blind and cmd.civet_mode == "service",
                                  use=use, with_handy=cmd.handy)
-                self.game.use_civet_wait(self.civet.run.blind or self.civet.allowed("edge",handy=cmd.handy))
+                self.game.use_civet_wait(cmd.civet_mode == "service" or self.civet.allowed("edge",handy=cmd.handy))
                 self.game.on_transition = self.civet.transition
                 self.civet_wait_since = self.civet_hint = None
                 self.civet_refill_commands.clear()
