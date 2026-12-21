@@ -1,5 +1,6 @@
 import json
 from contextlib import closing
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -38,6 +39,9 @@ def test_live_service_recording_stops_only_for_owner_and_survives_restart(tmp_pa
             assert client.post(endpoint, json=marker | {"ticket": viewer_ticket}).status_code == 403
             assert client.post(endpoint, json=marker | {"game": "different"}).status_code == 409
             client.post(endpoint, json=marker).raise_for_status()
+            log = client.app.state.live.civet.log
+            with patch.object(log, 'append', return_value=False):
+                assert client.post(endpoint, json=marker).status_code == 503
 
             async def pressure_and_disconnect():
                 transport.connection.notify(bytes.fromhex('d001000000000000e7ff00000000000000'))

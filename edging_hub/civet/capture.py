@@ -41,6 +41,7 @@ class CivetCapture:
         self.episode_anchored = False
         self.run = None
         self.observer = None
+        self.observed_gaps = 0
         self.enabled = False
         self.pending = deque(maxlen=self.log.capacity)
         self.pending_truncated = False
@@ -89,9 +90,10 @@ class CivetCapture:
             self.candidates.clear()
             for detector in self.detectors.values():
                 detector.reset()
-        self.append(event)
+        recorded = self.append(event)
         if event["kind"] == "pressure":
-            self.observe(event)
+            if recorded:
+                self.observe(event)
             self.evaluate(event)
 
     def observe(self, event):
@@ -99,6 +101,10 @@ class CivetCapture:
         # Shadow events must never reach the candidate queue or calibration.
         if self.observer is None or not self.enabled or self.live_phase == "paused":
             return
+        # The journal also creates gaps internally on overflow or storage errors.
+        if self.log.gaps != self.observed_gaps:
+            self.observer.reset()
+            self.observed_gaps = self.log.gaps
         sample = Sample(event["received_ns"], event["local_seq"], event["generation"],
                         event["pressure_kpa"], event["quality"])
         try:
@@ -283,13 +289,13 @@ class CivetCapture:
         while self.pending:
             self.log.append(self.pending.popleft())
 
-    def append(self, row):
-        if self.observer is not None and row["kind"] in {"gap", "refill_recovered"}:
+    def append(self, row) -> bool:
+        if self.observer is not None and row["kind"] == "refill_recovered":
             self.observer.reset()
         if not self.enabled or self.run is None:
-            return
+            return False
         if self.log.active is not None:
-            self.log.append(row)
+            return self.log.append(row)
         else:
             if len(self.pending) == self.pending.maxlen:
                 self.pending_truncated = True
@@ -297,6 +303,7 @@ class CivetCapture:
                 if first.get("episode_start") and first.get("episode_id") == self.episode_id:
                     self.episode_anchored = False
             self.pending.append(row)
+            return True
 
     def change_recording(self, enabled):
         if self.run is None or self.enabled == enabled:

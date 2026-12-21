@@ -38,6 +38,7 @@ class CivetRecordings:
     def __init__(self, path, *, capacity=4096):
         self.path = path
         self.capacity = capacity
+        self.gaps = 0
         self.active = None
         self.error = None
         self._initialized = False
@@ -73,6 +74,8 @@ class CivetRecordings:
         await self.flush()
 
     def _push_event(self, game_id, row):
+        if row["kind"] == "gap":
+            self.gaps += 1
         self._pending.append(("INSERT INTO event(game_id, data) VALUES (?, ?)", (game_id, row)))
 
     def begin(self, game_id, mode, source, at):
@@ -84,21 +87,22 @@ class CivetRecordings:
             (game_id, str(uuid4()), mode, source, at),
         ))
 
-    def append(self, row):
+    def append(self, row) -> bool:
         active = self.active
         if active is None:
-            return
+            return False
         if self._event_count + self._inflight_count >= self.capacity:
             if not active.overflowing:
                 active.overflowing = active.incomplete = True
                 self._push_event(active.game_id, dict(kind="gap", received_ns=row["received_ns"],
                                                      last_valid_ns=active.last_valid_ns, reason="queue_overflow"))
-            return
+            return False
         active.overflowing = False
         if row["kind"] == "pressure":
             active.last_valid_ns = row["received_ns"]
         self._event_count += 1
         self._push_event(active.game_id, row)
+        return True
 
     def finish(self, game_id, at, reason):
         active = self.active
@@ -141,6 +145,7 @@ class CivetRecordings:
                 if self.error is None:
                     log.exception("Civet recording storage unavailable")
                     if self.active is not None:
+                        self.active.incomplete = True
                         self._push_event(self.active.game_id, dict(
                             kind="gap", received_ns=perf_counter_ns(), reason="storage_unavailable",
                             last_valid_ns=self.active.last_valid_ns,

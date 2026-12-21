@@ -91,9 +91,11 @@ def calibration_router(capture, live, allow_device_change, read_log):
             raise HTTPException(409, "Сессия сменилась")
         # Motion controls are annotations only, not evidence for an automation audit.
         control = action.kind in {"motion_stop", "motion_resume"}
-        capture.append({"kind":"motion_marker" if control else "calibration_marker",
-                        "received_ns":stream.clock(), "class":action.kind,
-                        "input_clock":action.input_clock.model_dump() if action.input_clock else None})
+        row = {"kind": "motion_marker" if control else "calibration_marker",
+               "received_ns": stream.clock(), "class": action.kind,
+               "input_clock": action.input_clock.model_dump() if action.input_clock else None}
+        if log.error or not capture.append(row):
+            raise HTTPException(503, "Метка не сохранена. Проверьте запись Civet")
         return {"marked":action.kind}
 
     @routes.get("/profiles")

@@ -77,7 +77,8 @@ def test_observation_never_bridges_an_interruption(tmp_path, cause):
     asyncio.run(scenario())
 
 
-def test_service_ignores_timer_and_sensor_until_manual_confirmation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("db_failure", [True, False])
+def test_service_ignores_timer_and_sensor_until_manual_confirmation(tmp_path, monkeypatch, db_failure):
     monkeypatch.setattr("edging_hub.session.Random", lambda: Random(4))
 
     async def scenario():
@@ -100,8 +101,16 @@ def test_service_ignores_timer_and_sensor_until_manual_confirmation(tmp_path, mo
         assert capture.run.use == "record"
         live.command(Command(ticket=ticket, command_id="timer", action="enable_edge_timer", game=live.game.id))
         for i in range(140):
+            if i == 120 and db_failure:
+                live.storage_failure()
             pressure(capture, i, trace(i))
         _, rows = decode_recording(await capture.log.export(live.game.id))
+        if db_failure:
+            assert live.view(ticket)["state"]["phase"] == "paused"
+            assert capture.live_phase == "paused"
+            assert not any(row["kind"] == "wave_observation" for row in rows)
+            await capture.stream.close()
+            return
         assert any(row["kind"] == "wave_observation" and row["phase"] == "edge_ready" for row in rows)
         now[0] += 14
         live.tick()
@@ -129,4 +138,32 @@ def test_observer_failure_does_not_stop_raw_capture(tmp_path, monkeypatch):
         assert [r["kind"] for r in rows].count("wave_error") == 1
         assert [r["kind"] for r in rows].count("pressure") == 5
         assert not capture.candidates
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("cause", ["overflow", "storage"])
+def test_journal_gap_restarts_observation(tmp_path, monkeypatch, cause):
+    async def scenario():
+        capture = CivetCapture(tmp_path/"capture.db", SimulatedTransport())
+        capture.begin("g", "service", 0, parameters={})
+        for i in range(120):
+            pressure(capture, i, trace(i))
+        if cause == "overflow":
+            capture.log.capacity = 121  # Context and 120 pressure samples.
+            pressure(capture, 120, trace(120))
+        else:
+            def unavailable(batch):
+                raise OSError()
+            with monkeypatch.context() as patch:
+                patch.setattr(capture.log, "_commit", unavailable)
+                await capture.log.flush()
+            pressure(capture, 120, trace(120))
+        await capture.log.flush()
+        for i in range(121, 140):
+            pressure(capture, i, trace(i))
+        capture.sync(dict(id="g", phase="finished", reason="normal", elapsed=14), handy=False)
+        meta, rows = decode_recording(await capture.log.export("g"))
+        assert meta["status"] == "incomplete"
+        assert [row["kind"] for row in rows].count("gap") == 1
+        assert not any(row["kind"] == "wave_observation" for row in rows)
     asyncio.run(scenario())

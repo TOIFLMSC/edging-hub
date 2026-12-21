@@ -355,6 +355,8 @@ class LiveGame:
                 self.handy_cloud.arm(False)
             else:
                 self.handy.stop()
+            if self.civet is not None and self.civet.run is not None and self.civet.run.mode == "service":
+                self.civet.sync(dict(self.state, phase="paused", bpm=0), handy=self.handy_selected)
 
     def tick(self):
         if not self.active():
