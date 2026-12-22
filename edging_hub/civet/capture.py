@@ -126,16 +126,16 @@ class CivetCapture:
             self.observer = None
             self.append(dict(kind="wave_error", algorithm="wave_v2", received_ns=sample.received_ns))
             return
-        if zone and self.observer.trace["v21"]:
-            self.append(dict(kind="wave_v21_observation", algorithm="wave_v2_1", received_ns=zone.at_ns,
-                             generation=sample.generation, local_seq=sample.local_seq, phase=self.live_phase,
-                             window=self.live_window, v2=zone.detected, held_ms=self.observer.trace["held_ms"]))
         if zone and zone.detected:
             self.append(dict(kind="wave_observation", algorithm="wave_v2", received_ns=zone.at_ns,
                              generation=sample.generation, local_seq=sample.local_seq, phase=self.live_phase,
                              window=self.live_window, wave=zone.wave, smooth=zone.smooth,
                              prominence=zone.prominence, lead=zone.lead, approach=zone.approach,
                              roughness=zone.roughness, background_roughness=zone.background_roughness))
+        if zone and self.observer.trace["v21"]:
+            self.append(dict(kind="wave_v21_observation", algorithm="wave_v2_1", received_ns=zone.at_ns,
+                             generation=sample.generation, local_seq=sample.local_seq, phase=self.live_phase,
+                             window=self.live_window, v2=zone.detected, held_ms=self.observer.trace["held_ms"]))
 
     def status(self, enabled):
         stream = self.stream.status()

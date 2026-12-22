@@ -11,6 +11,7 @@ from edging_hub.civet.recordings import decode_recording
 from edging_hub.civet.transport import SimulatedTransport
 from test_civet_browser_transport import D0
 from test_civet_observer import pressure
+from test_civet_wave_zone import trace
 
 
 def frame(seq, ms):
@@ -76,4 +77,21 @@ def test_plateau_without_lead_requires_continuity(tmp_path, interrupt):
         else:
             assert hits and hits[0]["held_ms"] >= 400 and not hits[0]["v2"]
         assert not cap.candidates and not cap.last_automatic
+    asyncio.run(scenario())
+
+
+def test_legacy_decision_has_priority_when_only_one_event_fits(tmp_path):
+    async def scenario():
+        cap = CivetCapture(tmp_path/"bounded.db", SimulatedTransport())
+        cap.log.capacity = 130  # Context, samples 0..127 and one decision.
+        cap.begin("g", "service", 0, parameters={})
+        for i in range(128):
+            pressure(cap, i, trace(i))
+        cap.sync(dict(id="g", phase="finished", reason="normal", elapsed=13), handy=False)
+        metadata, rows = decode_recording(await cap.log.export("g"))
+        assert metadata["status"] == "incomplete"
+        assert [r["kind"] for r in rows[-4:]] == [
+            "pressure", "wave_observation", "gap", "recording_end"
+        ]
+        assert rows[-4]["wave_trace"]["v21"] and rows[-2]["reason"] == "queue_overflow"
     asyncio.run(scenario())
