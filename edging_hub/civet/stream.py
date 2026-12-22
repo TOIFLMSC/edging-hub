@@ -44,6 +44,7 @@ class CivetStream:
         self._initial_samples = []
         self._last_ready_sample = None
         self._sequence = 0
+        self._browser_previous = None
         self._token = None
         self._waiting_since = None
         self._subscribed = False
@@ -89,7 +90,8 @@ class CivetStream:
             try:
                 self.connection = await self.transport.connect(device_id, lambda: self._dropped(token))
                 self._require_active(token)
-                await self.connection.subscribe(lambda payload: self._receive(token, payload))
+                self._browser_previous = None
+                await self.connection.subscribe(lambda payload, timing=None: self._receive(token, payload, timing))
                 self._subscribed = True
                 self._require_active(token)
                 now = self.clock()
@@ -210,7 +212,7 @@ class CivetStream:
             self._reset_window()
             self._set_state("stale", now)
 
-    def _receive(self, token, payload):
+    def _receive(self, token, payload, timing=None):
         if self._token is not token or self.state not in {"waiting", "streaming", "stale"}:
             return
         now = self.clock()
@@ -241,7 +243,16 @@ class CivetStream:
         self._sequence += 1
         quality = "fresh" if self.state == "streaming" else "stabilizing"
         self.sample = Sample(now, self._sequence, self.generation, pressure, quality)
-        self._publish("pressure", now, local_seq=self._sequence, pressure_kpa=pressure, quality=quality)
+        # Interval differences are meaningful across clocks. Absolute offsets are not.
+        if timing is not None:
+            if self._browser_previous is not None:
+                seq, callback, arrival = self._browser_previous
+                timing.update(seq_delta=timing["seq"]-seq,
+                              interval_ms=round(timing["callback_ms"]-callback, 3),
+                              server_interval_ms=round((now-arrival)/1e6, 3))
+            self._browser_previous = timing["seq"], timing["callback_ms"], now
+        self._publish("pressure", now, local_seq=self._sequence, pressure_kpa=pressure, quality=quality,
+                      **({"browser": timing} if timing is not None else {}))
 
     def status(self):
         now = self.clock()

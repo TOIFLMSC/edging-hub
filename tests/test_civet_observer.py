@@ -34,8 +34,13 @@ def test_shadow_recording_uses_only_pressure_and_survives_phase_change(tmp_path,
         signals = [r for r in rows if r["kind"] == "wave_observation"]
         if mode == "battle":
             assert not signals and "observer" not in rows[0]
+            assert not any("wave_trace" in r or r["kind"] == "wave_v21_observation" for r in rows)
             return
         assert rows[0]["observer"] == "wave_v2"
+        assert rows[0]["observers"] == ["wave_v2", "wave_v2_1"]
+        assert [r["local_seq"] for r in rows if r["kind"] == "wave_v21_observation" and r["v2"]] == [
+            r["local_seq"] for r in signals
+        ]
         assert signals and all(s["phase"] == "edge_hold" for s in signals)
         assert all(s["received_ns"] == s["local_seq"]*100_000_000 for s in signals)
         assert not any(r["kind"] in {"decision", "candidate"} for r in rows)
@@ -73,7 +78,7 @@ def test_observation_never_bridges_an_interruption(tmp_path, cause):
             pressure(capture, i, trace(i))
         capture.sync(dict(id=game, phase="finished", reason="normal", elapsed=14), handy=False)
         _, rows = decode_recording(await capture.log.export(game))
-        assert not [r for r in rows if r["kind"] == "wave_observation"]
+        assert not [r for r in rows if r["kind"] in {"wave_observation", "wave_v21_observation"}]
     asyncio.run(scenario())
 
 
@@ -108,7 +113,7 @@ def test_service_ignores_timer_and_sensor_until_manual_confirmation(tmp_path, mo
         if db_failure:
             assert live.view(ticket)["state"]["phase"] == "paused"
             assert capture.live_phase == "paused"
-            assert not any(row["kind"] == "wave_observation" for row in rows)
+            assert not any(row["kind"] in {"wave_observation", "wave_v21_observation"} for row in rows)
             await capture.stream.close()
             return
         assert any(row["kind"] == "wave_observation" and row["phase"] == "edge_ready" for row in rows)
@@ -165,5 +170,5 @@ def test_journal_gap_restarts_observation(tmp_path, monkeypatch, cause):
         meta, rows = decode_recording(await capture.log.export("g"))
         assert meta["status"] == "incomplete"
         assert [row["kind"] for row in rows].count("gap") == 1
-        assert not any(row["kind"] == "wave_observation" for row in rows)
+        assert not any(row["kind"] in {"wave_observation", "wave_v21_observation"} for row in rows)
     asyncio.run(scenario())

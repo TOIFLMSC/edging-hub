@@ -4,6 +4,7 @@ import asyncio
 from contextlib import suppress
 from hashlib import sha256
 from secrets import token_urlsafe
+from struct import Struct
 
 from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -11,10 +12,13 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from .transport import Device
 
 BROWSER_SOURCE = "web-bluetooth"
+# Per-link counter, performance.now(), loop lag, WS backlog, visibility flags.
+TIMING = Struct("!IdIHB")
 
 
 class BrowserHello(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    timing: bool = Field(default=False, strict=True)
     ticket: str = Field(min_length=1, max_length=100)
     device: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9+/_=-]+$")
 
@@ -30,6 +34,7 @@ class BrowserConnection:
     def __init__(self, socket, hello):
         self.socket = socket
         self.ticket = hello.ticket
+        self.timing = hello.timing
         self.link_id = token_urlsafe(16)
         fingerprint = sha256(("edging-hub-civet-browser:" + hello.device).encode()).hexdigest()
         self.device = Device(fingerprint, "Civet · Bluetooth браузера", fingerprint)
@@ -65,6 +70,18 @@ class BrowserConnection:
     def accept_frame(self, message):
         raw = message.get("bytes")
         if raw is not None:
+            if self.timing:
+                if not 1 <= len(raw) - TIMING.size <= 64:
+                    return False
+                seq, ms, lag, queued, flags = TIMING.unpack_from(raw)
+                if not seq or not 0 <= ms <= 2**53 or flags >= 6:
+                    return False
+                if self.listener is not None:
+                    self.listener(raw[TIMING.size:], dict(
+                        seq=seq, callback_ms=ms, loop_lag_ms=lag, queued_bytes=queued,
+                        hidden=bool(flags & 1), indicator=("hidden", "unavailable", "fresh")[flags >> 1],
+                    ))
+                return True
             if not 1 <= len(raw) <= 64:
                 return False
             if self.listener is not None:

@@ -70,7 +70,9 @@ class CivetCapture:
                     self.append({"kind":"gap","received_ns":event["received_ns"],"reason":"civet_refill"})
                 if self.refill.state is not None:
                     return
-            event = event | {"baseline_matches":self.stream.baseline_matches}
+            timing = event.get("browser")
+            event = {k: v for k, v in event.items() if k != "browser"}
+            event["baseline_matches"] = self.stream.baseline_matches
             self.samples.append(event)
             self.reference_samples.append(event)
             if self.run is not None:
@@ -90,11 +92,19 @@ class CivetCapture:
             self.candidates.clear()
             for detector in self.detectors.values():
                 detector.reset()
-        recorded = self.append(event)
-        if event["kind"] == "pressure":
-            if recorded:
-                self.observe(event)
-            self.evaluate(event)
+        if event["kind"] != "pressure":
+            self.append(event)
+            return
+        if self.run is not None and self.run.mode == "service" and self.enabled:
+            # Keep diagnostics in the private recording only, never in UI samples.
+            record = event.copy()
+            if timing is not None:
+                record["browser"] = timing
+            if self.append(record):
+                self.observe(record)
+        else:
+            self.append(event)
+        self.evaluate(event)
 
     def observe(self, event):
         # Keep observing after the manual mark and outside eligible windows.
@@ -109,11 +119,17 @@ class CivetCapture:
                         event["pressure_kpa"], event["quality"])
         try:
             zone = self.observer.update(sample)
+            # No await between enqueue and enrichment. Each sample owns a fresh trace.
+            event["wave_trace"] = self.observer.trace
         except Exception:
             # Losing the experiment must not interrupt raw capture or the game.
             self.observer = None
             self.append(dict(kind="wave_error", algorithm="wave_v2", received_ns=sample.received_ns))
             return
+        if zone and self.observer.trace["v21"]:
+            self.append(dict(kind="wave_v21_observation", algorithm="wave_v2_1", received_ns=zone.at_ns,
+                             generation=sample.generation, local_seq=sample.local_seq, phase=self.live_phase,
+                             window=self.live_window, v2=zone.detected, held_ms=self.observer.trace["held_ms"]))
         if zone and zone.detected:
             self.append(dict(kind="wave_observation", algorithm="wave_v2", received_ns=zone.at_ns,
                              generation=sample.generation, local_seq=sample.local_seq, phase=self.live_phase,
@@ -277,7 +293,8 @@ class CivetCapture:
             "profile_revision": self.profiles.get("edge", {}).get("id"), "parameters": run.parameters,
             "profiles": {key: profile["id"] for key,profile in self.profiles.items()},
             "blind": run.blind, "device": self.device, "with_handy":run.with_handy,
-            **({"observer": "wave_v2"} if self.observer is not None else {}),
+            **({"observer": "wave_v2", "observers": ["wave_v2", "wave_v2_1"]}
+               if self.observer is not None else {}),
         })
         if at > run.started_ns:
             reason = "recording_disabled" if self.disabled_before_attach else "awaiting_sensor"

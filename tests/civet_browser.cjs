@@ -62,7 +62,7 @@ async function check() {
     assert.equal(await marks.isVisible(),false);
     await page.getByLabel('Сервисная сессия Civet',{exact:true}).check();
     assert.equal(await page.getByLabel('Верхний порог, кПа',{exact:true}).isVisible(),false);
-    await page.getByText(/Wave v2 · Только запись/).waitFor();
+    await page.getByText(/Wave v2 и v2.1 · Только запись/).waitFor();
     const [savedResponse]=await Promise.all([
       page.waitForResponse(response=>response.url().endsWith('/api/civet/calibration/profiles')
         && response.request().method()==='POST'),

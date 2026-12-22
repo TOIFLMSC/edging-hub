@@ -21,6 +21,7 @@ export function civetBluetooth(account,getTicket) {
     if (!current || link!==current) return;
     link=null;
     clearTimeout(current.timeout);
+    clearInterval(current.heartbeat);
     current.device.removeEventListener('gattserverdisconnected',current.onDrop);
     current.pressure?.removeEventListener('characteristicvaluechanged',current.onPressure);
     current.socket.close();
@@ -62,7 +63,7 @@ export function civetBluetooth(account,getTicket) {
         device.addEventListener('gattserverdisconnected',dropped);
         ws.onclose=dropped;
         ws.onerror=dropped;
-        ws.onopen=()=>ws.send(JSON.stringify({ticket,device:device.id}));
+        ws.onopen=()=>ws.send(JSON.stringify({ticket,device:device.id,timing:true}));
 
         async function openGatt() {
           const gatt=await device.gatt.connect();
@@ -77,14 +78,37 @@ export function civetBluetooth(account,getTicket) {
           const notifications=await civet.getCharacteristic(pressure);
           if (!live()) return null;
           current.pressure=notifications;
+          // Only a diagnostic clock. The server still owns freshness and safety.
+          const indicator=document.querySelector('[data-civet-motion]');
+          let sequence=0, tick=performance.now(), lag=0;
+          current.heartbeat=setInterval(()=>{
+            const now=performance.now();
+            lag=Math.max(lag,now-tick-100);
+            tick=now;
+          },100);
           current.onPressure=event=>{
+            const now=performance.now();
             if (!live()) return;
-            if (ws.bufferedAmount>128) {
+            const queued=ws.bufferedAmount;
+            // Same maximum of seven buffered 17-byte D0 packets, now with headers.
+            if (queued>7*(17+19)) {
               disconnect(current,'Поток Civet задерживается');
               return;
             }
             const value=event.target.value;
-            ws.send(value.buffer.slice(value.byteOffset,value.byteOffset+value.byteLength));
+            // Network byte order, paired with TIMING in civet/browser.py.
+            const bytes=new Uint8Array(19+value.byteLength);
+            const header=new DataView(bytes.buffer);
+            header.setUint32(0,++sequence);
+            header.setFloat64(4,now);
+            header.setUint32(12,Math.min(0xffffffff,Math.max(lag,now-tick-100)));
+            lag=0;
+            header.setUint16(16,queued);
+            const visible=indicator && !indicator.hidden;
+            header.setUint8(18,(document.hidden?1:0) |
+              (visible ? (indicator.classList.contains('fresh') ? 4 : 2) : 0));
+            bytes.set(new Uint8Array(value.buffer,value.byteOffset,value.byteLength),19);
+            ws.send(bytes);
           };
           notifications.addEventListener('characteristicvaluechanged',current.onPressure);
           await notifications.startNotifications();

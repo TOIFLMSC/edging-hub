@@ -23,7 +23,7 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account) 
     </div>
     <label class="toggle" data-civet-recording-label hidden><input type="checkbox" data-civet-recording>Записывать давление Civet</label>
     <label class="toggle" data-civet-service-label hidden><input type="checkbox" data-civet-service disabled>Сервисная сессия Civet</label>
-    <small data-wave-info hidden>Wave v2 · Только запись. Edge подтверждаешь вручную.</small>
+    <small data-wave-info hidden>Wave v2 и v2.1 · Только запись. Edge подтверждаешь вручную.</small>
     <label class="toggle" data-civet-blind-label hidden><input type="checkbox" data-civet-blind>Слепой контрольный прогон</label>
     <label class="field" data-civet-mode-label><span>Режим Civet</span><select data-civet-use>
       <option value="record">Запись</option><option value="prompt">Подсказки</option>
