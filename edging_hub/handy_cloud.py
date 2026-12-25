@@ -694,14 +694,17 @@ class CloudHandy:
                 and valid_clock_ms(synced.get('clock_offset'), minimum=-MAX_CLOCK_MS)):
             raise HandyCloudError('Handy Cloud не подтвердил синхронизацию часов')
 
+    def _expire_control(self):
+        if self.clock_guard or self._clock_gap():
+            self._record_fault(FRAME_EXPIRED)
+        else:
+            self.arm(False)
+
     def heartbeat(self, browser_delay_ms=DEFAULT_BROWSER_DELAY_MS):
         if self.armed:
             now = self.clock()
             if now >= self.lease_until:
-                if self.clock_guard:
-                    self._record_fault(FRAME_EXPIRED)
-                else:
-                    self.arm(False)
+                self._expire_control()
             else:
                 self.heartbeat_received = True
                 self.lease_until = now + LEASE
@@ -1384,7 +1387,7 @@ class CloudHandy:
     async def step(self):
         self.expire_recovery()
         if self.armed and self.clock() >= self.lease_until:
-            self.arm(False)
+            self._expire_control()
         if self.recovery is not None:
             if not await self._repair(self.recovery):
                 return

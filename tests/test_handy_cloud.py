@@ -1433,6 +1433,25 @@ def test_failed_stop_during_rest_fences_the_next_recovery_play():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('heartbeat_first', [False, True])
+def test_expired_control_during_clock_gap_requires_protective_pause(heartbeat_first):
+    async def run():
+        now, remote, cloud = await prepare(ProMockCloud())
+        cloud.arm(True, auto_reconnect=True)
+        cloud.heartbeat(20)
+        cloud.sync(sample(now[0]) | {'context': ('one', 'play')})
+        await cloud.step()
+        assert remote.playing
+        now[0] += 3.1
+        if heartbeat_first:
+            cloud.heartbeat(20)
+        await cloud.step()
+        assert cloud.faulted and not cloud.armed and not remote.playing
+        assert cloud.recovery is None
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('when', ['before_gap', 'during_gap'])
 def test_unconfirmed_stroke_change_blocks_clock_restart(when):
     async def run():
