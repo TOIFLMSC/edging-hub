@@ -3,6 +3,7 @@ import {editor, el, formats} from './editor.js';
 import {telegramPicker, readNotice} from './telegram-picker.js';
 import {telegramSettings} from './telegram-account.js';
 import {handyPanel} from './handy.js';
+import {civetJournal} from './civet-journal.js';
 import {accountPage, showGateStatus, showSignIn, usersPage} from './account.js';
 
 const gate = document.querySelector('#account-gate');
@@ -434,16 +435,27 @@ function ready(item) {
   });
 }
 function historyPage(games) {
+  const {api}=profile;
   page('Журнал','history');
   heading('Журнал');
   if (!games.length) main.append(el('p','Завершённых сессий пока нет.','empty'));
   for (const game of games) {
     const card=el('article',undefined,'card');
     const seconds=Math.floor(game.elapsed);
-    card.append(el('h2',game.preset),el('p',Math.floor(seconds/60)+' мин '+seconds%60+' с'),
+    card.append(el('h2',game.preset+(game.civet_mode==='service'?' · Сервисная сессия':'')),
+      el('p',Math.floor(seconds/60)+' мин '+seconds%60+' с'),
       markFocus(button('Открыть сессию',()=>navigate({view:'result',id:game.id})),'result:'+game.id));
     main.append(card);
   }
+  const recordings=el('div');
+  main.append(recordings);
+  api('civet/recordings').then(incomplete=>{
+    for (const item of incomplete) {
+      if (!games.some(game=>game.id===item.game_id)) recordings.append(civetJournal(item.game_id,api,{incomplete:true}));
+    }
+  }).catch(err=>{
+    if (err.status!==404) recordings.append(el('p','Не удалось загрузить отдельные записи Civet.'));
+  });
 }
 function settingsPage() {
   const {api}=profile;
@@ -551,7 +563,7 @@ async function loadView({view,id},message,result) {
       const fromHistory=history.state?.from==='#history';
       page('Итог',fromHistory?'history':'library');
       main.append(sessionReport(snapshot,()=>backTo({view:fromHistory?'history':'library'}),
-        fromHistory?'К журналу':'К генераторам'));
+        fromHistory?'К журналу':'К генераторам'),civetJournal(id,api));
     };
   }
   if (view==='editor' && id==='new') {

@@ -33,6 +33,28 @@ async function checkLoginDelivery(page) {
   const button = name => page.getByRole('button',{name,exact:true});
   await button('Настройки').click();
   await button('Подключить Telegram').click();
+  await button('Войти по QR-коду').click();
+  assert.equal(await page.locator('dialog input:invalid:focus').getAttribute('name'),'api_id');
+  await button('Закрыть').click();
+  status = {state:'disconnected',account:null,saved_app:true};
+  await button('Подключить Telegram').click();
+  const savedQR = button('Войти по QR-коду');
+  await savedQR.waitFor();
+  const login = page.getByRole('dialog',{name:'Вход в Telegram'});
+  const hash = login.locator('input[name=api_hash]');
+  // A password manager can fill the hash even when the user didn't enter an API ID.
+  if (await hash.count()) await hash.fill('autofilled-password');
+  await savedQR.click();
+  const savedImage = login.getByRole('img',{name:'QR-код для входа в Telegram'});
+  await savedImage.waitFor();
+  assert.ok(await savedImage.evaluate(async img=>{await img.decode();return img.naturalWidth>=150;}));
+  await button('Закрыть').click();
+  await button('Подключить Telegram').click();
+  await button('Ввести данные вручную').click();
+  await hash.fill('autofilled-password');
+  await button('Вернуться к сохранённым данным').click();
+  assert.equal(await login.locator('input').count(),0);
+  await button('Ввести данные вручную').click();
   await page.getByLabel('API ID',{exact:true}).fill('123');
   await page.getByLabel('API hash',{exact:true}).fill('a'.repeat(32));
   await page.getByLabel('Номер телефона',{exact:true}).fill('+1\u00a0(000)\u202f000-0000');

@@ -452,16 +452,16 @@ class Prefetch:
     def status(self, *, launch=False):
         batch = self.order()
         ready = sum(bool(self.ready(self.file_key(peer, item), item)) for peer, item in batch)
-        status = dict(ready=ready, planned=self.queue.positions(), message=self.message())
+        status = dict(ready=ready, planned=self.queue.positions(), message=self.message(include_warning=launch))
         if launch:
             status['playable'] = bool(ready and self.first_candidate(batch))
         return status
 
-    def message(self):
+    def message(self, *, include_warning=False):
         for peer, item in self.heads(self.order()):
             if waiting := self.waiting(self.file_key(peer, item)):
                 return waiting.message
-        return self.queue.warning or self.queue.plan_error
+        return (self.queue.warning if include_warning else None) or self.queue.plan_error
 
     async def duration(self, offer, path):
         if offer.duration is not None:

@@ -380,6 +380,79 @@ def test_handy_pro_disarms_if_device_settings_change(phase):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('case', ['transient', 'changed', 'offline', 'late', 'twice'])
+def test_pro_refill_retries_only_a_safe_read_inside_the_buffer(case):
+    async def run():
+        now, remote, cloud = await prepare(ProMockCloud())
+        await cloud.step()
+        now[0] += 1.7 if case == 'late' else .4
+        cloud.heartbeat()
+        cloud.sync(sample(now[0]))
+        request = remote.request
+        reads = []
+        remote.calls.clear()
+
+        async def unreliable(method, path, body=None):
+            if path == '/settings/slider':
+                reads.append(path)
+                if case == 'offline':
+                    raise HandyCloudUnavailable('offline')
+                if len(reads) == 1 or case == 'twice':
+                    raise HandyCloudUnconfirmed('lost GET') from TimeoutError()
+                if case == 'changed':
+                    remote.settings['x_max_speed'] = 800
+            return await request(method, path, body)
+
+        remote.request = unreliable
+        await cloud.step()
+        assert len(reads) == (1 if case in {'late', 'offline'} else 2)
+        writes = [path for _, path, _ in remote.calls if path in {'/hsp/play', '/hsp/add'}]
+        if case == 'transient':
+            assert remote.playing and writes == ['/hsp/add'] and not cloud.recovering
+        else:
+            assert not remote.playing and not writes and cloud.faulted
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('action', ['pause', 'disarm'])
+@pytest.mark.parametrize('phase', ['prepare', 'refill', 'repair'])
+def test_stop_preempts_blocked_pro_read_without_waiting_for_reply(action, phase):
+    async def run():
+        now, remote, cloud = await prepare(ProMockCloud())
+        if phase != 'prepare':
+            await cloud.step()
+            now[0] += .4
+            cloud.heartbeat()
+            cloud.sync(sample(now[0]))
+        if phase == 'repair':
+            cloud.auto_reconnect = True
+            assert cloud._begin_recovery(HandyCloudUnavailable('offline'))
+            assert cloud.frame is None
+        remote.hold_profile_read()
+        remote.calls.clear()
+        pending = asyncio.create_task(cloud.step())
+        try:
+            await asyncio.wait_for(remote.profile_read_started.wait(), 1)
+            if action == 'pause':
+                cloud.pause()
+            else:
+                cloud.arm(False)
+            done, _ = await asyncio.wait([pending], timeout=.3)
+            assert done, 'stop blocked on profile GET'
+            await pending
+            paths = [path for _, path, _ in remote.calls]
+            if phase == 'refill':
+                assert paths == ['/hsp/stop', '/hsp/flush', '/hsp/state']
+            assert not {'/hsp/setup', '/hsp/add', '/hsp/play'}.intersection(paths)
+            assert not remote.playing and cloud.stop_confirmed and not cloud.recovering
+        finally:
+            remote.release_profile_read.set()
+            await pending
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('phase', ['cutoff_covered', 'timeout', 'cloud_error', 'preparing', 'prepared'])
 def test_handy_pro_can_resume_after_pause_cancels_a_profile_read(phase):
     async def run():
@@ -1004,6 +1077,13 @@ def test_scheduled_cutoff_does_not_disarm_if_the_next_phase_is_already_moving():
     asyncio.run(run())
 
 
+def drive_between_cloud_steps(live, now, at):
+    # Simulate a healthy 25 ms game clock separately from the slower HTTP worker.
+    while now[0] + .025 < at:
+        now[0] += .025
+        live.tick()
+
+
 def test_live_waits_for_cloud_then_uses_one_clock_for_the_first_beat(tmp_path, monkeypatch):
     async def run():
         now, remote, cloud = await prepare()
@@ -1023,6 +1103,7 @@ def test_live_waits_for_cloud_then_uses_one_clock_for_the_first_beat(tmp_path, m
         assert live.view(ticket)['beat']['moving'] is False
 
         async def tick(at):
+            drive_between_cloud_steps(live, now, at)
             now[0] = at
             live.handy_signal(ticket, 'handy_heartbeat:320')
             live.tick()
@@ -1058,6 +1139,7 @@ def test_live_reconnects_a_lost_stream_without_pausing_until_retries_fail(tmp_pa
                                     handy=True, handy_stroke=cloud.stroke, handy_connection=cloud.connection_id))['id']
 
         async def tick(at):
+            drive_between_cloud_steps(live, now, at)
             now[0] = max(now[0], at)
             live.handy_signal(ticket, 'handy_heartbeat:20')
             live.tick()
@@ -1282,6 +1364,7 @@ def test_recovery_during_prepare_preserves_the_shared_first_beat(tmp_path, monke
         remote.before = miss_first_read
 
         async def tick(at):
+            drive_between_cloud_steps(live, now, at)
             now[0] = at
             live.handy_signal(ticket, 'handy_heartbeat:20')
             live.tick()
@@ -1346,6 +1429,131 @@ def test_failed_stop_during_rest_fences_the_next_recovery_play():
         last_setup = max(i for i, path in enumerate(paths) if path == '/hsp/setup')
         assert paths[last_stop:last_stop + 3] == ['/hsp/stop', '/hsp/flush', '/hsp/state']
         assert last_stop + 2 < last_setup
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('heartbeat_first', [False, True])
+def test_expired_control_during_clock_gap_requires_protective_pause(heartbeat_first):
+    async def run():
+        now, remote, cloud = await prepare(ProMockCloud())
+        cloud.arm(True, auto_reconnect=True)
+        cloud.heartbeat(20)
+        cloud.sync(sample(now[0]) | {'context': ('one', 'play')})
+        await cloud.step()
+        assert remote.playing
+        now[0] += 3.1
+        if heartbeat_first:
+            cloud.heartbeat(20)
+        await cloud.step()
+        assert cloud.faulted and not cloud.armed and not remote.playing
+        assert cloud.recovery is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('when', ['before_gap', 'during_gap'])
+def test_unconfirmed_stroke_change_blocks_clock_restart(when):
+    async def run():
+        now, remote, cloud = await prepare(ProMockCloud())
+        cloud.arm(True, auto_reconnect=True)
+        cloud.heartbeat(20)
+        cloud.sync(sample(now[0]) | {'context': ('one', 'play')})
+        await cloud.step()
+        assert remote.playing
+        if when == 'during_gap':
+            now[0] += .35
+        cloud.set_stroke(StrokeRange(lower=10, upper=95))
+        if when == 'before_gap':
+            now[0] += .35
+        await cloud.step()
+        assert not remote.playing and cloud.faulted and not cloud.armed
+        assert cloud.recovery is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('next_context', [None, ('one', 'play')])
+def test_missing_sensor_context_cannot_turn_clock_gap_into_network_restart(next_context):
+    async def run():
+        now, remote, cloud = await prepare(ProMockCloud())
+        cloud.arm(True, auto_reconnect=True)
+        cloud.heartbeat(20)
+        cloud.sync(sample(now[0]) | {'context': None})
+        await cloud.step()
+        assert remote.playing
+        now[0] += 1.9
+        cloud.heartbeat(20)
+        cloud.sync(sample(now[0]) | {'context': next_context})
+        await cloud.step()
+        assert not remote.playing and cloud.faulted and not cloud.armed
+        assert cloud.recovery is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('outcome', ['recover', 'pause', 'stop', 'hidden', 'changed', 'no_ack',
+                                     'late', 'unconfirmed', 'no_heartbeat', 'unstable', 'new_device',
+                                     'tick_first', 'civet_drop'])
+def test_short_clock_gap_requires_fresh_control_and_stable_unchanged_frames(outcome):
+    async def run():
+        now, remote, cloud = await prepare(ProMockCloud())
+        cloud.arm(True, auto_reconnect=True)
+        cloud.heartbeat(20)
+        context = ('one', 'play')
+        cloud.sync(sample(now[0]) | {'context': context})
+        await cloud.step()
+        assert remote.playing
+        remote.calls.clear()
+        now[0] += 1.9 if outcome == 'tick_first' else .35
+        if outcome == 'tick_first':
+            cloud.heartbeat(20)
+            cloud.sync(sample(now[0]) | {'context': context})
+        if outcome == 'unconfirmed':
+            remote.lose_next_hsp_state = True
+        await cloud.step()
+        assert not remote.playing and not remote.points
+        assert [path for _, path, _ in remote.calls][:3] == ['/hsp/stop', '/hsp/flush', '/hsp/state']
+        if outcome == 'unconfirmed':
+            assert cloud.faulted and not cloud.armed
+            return
+        assert cloud.recovering and cloud.clock_challenge
+        token = cloud.clock_challenge
+        if outcome == 'pause':
+            cloud.pause()
+        elif outcome == 'stop':
+            cloud.arm(False)
+        elif outcome == 'hidden':
+            cloud.clock_ack(token, visible=False)
+        elif outcome == 'changed':
+            context = ('one', 'edge_hold')
+        elif outcome == 'new_device':
+            remote.info['fw_version'] = '9.9.9'
+        elif outcome == 'civet_drop':
+            async def drop(path):
+                if path == '/hsp/setup':
+                    cloud.check_clock_context = lambda _: False
+            remote.before = drop
+        elif outcome == 'late':
+            now[0] = 103.01
+        for i in range(65):
+            now[0] += .12 if outcome == 'unstable' else .05
+            if outcome != 'no_heartbeat':
+                cloud.heartbeat(20)
+            if outcome not in {'hidden', 'no_heartbeat', 'tick_first'}:
+                cloud.clock_ack('stale' if outcome == 'no_ack' else token, visible=True)
+            cloud.sync(sample(now[0]) | {'context': context})
+            await cloud.step()
+            if i == 0:
+                assert not remote.playing
+            if remote.playing:
+                break
+        if outcome == 'recover':
+            assert remote.playing and not cloud.recovering and now[0] < 103
+            assert max(t for t, _ in cloud.stream.points) <= 103
+        else:
+            assert not cloud.armed and not remote.playing
+            assert not any(path == '/hsp/play' for _, path, _ in remote.calls)
 
     asyncio.run(run())
 
@@ -1751,6 +1959,14 @@ def test_cloud_reuses_the_add_connection_without_sharing_it_with_stop(monkeypatc
         await api.request('PUT', '/hsp/add', {'points': []})
         await api.request('PUT', '/hsp/stop')
         assert len(opened) == 2 and sent[0][0] is sent[1][0] and sent[2][0] is not sent[0][0]
+        await api.request('GET', '/settings/slider')
+        await api.request('GET', '/settings/slider')
+        assert len(opened) == 3 and sent[3][0] is sent[4][0] is opened[2]
+        # A concurrent watcher (or a cancelled read still in a thread) cannot block a fresh read.
+        with api.profile_lock:
+            await asyncio.wait_for(api.request('GET', '/settings/slider'), 1)
+            await asyncio.wait_for(api.request('PUT', '/hsp/stop'), 1)
+        assert len(opened) == 5 and sent[5][0] is opened[3] and sent[6][0] is opened[4]
 
     monkeypatch.setattr('edging_hub.handy_cloud.HTTPSConnection', lambda *_args, **_options: Connection())
     asyncio.run(run())

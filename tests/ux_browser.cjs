@@ -398,6 +398,7 @@ async function checkCloudHandy(page, url) {
       constructor(options) {
         if (globalThis.handySoundBlocked) throw Error('Audio output unavailable');
         super(options);
+        globalThis.handyAudioContext=this;
       }
     };
     const start=globalThis.AudioBufferSourceNode.prototype.start;
@@ -593,6 +594,11 @@ async function checkCloudHandy(page, url) {
   });
   spaceOutFrames = false;
 
+  const beforeAudioLoss = playCount(await remote(state => state.playing));
+  await page.evaluate(()=>globalThis.handyAudioContext.suspend());
+  await resume.waitFor({timeout:5000});
+  assert.equal(playCount(await remote(stopped)),beforeAudioLoss);
+
   await button(page, 'К карточке запуска').click();
   await remote(stopped);
 
@@ -622,6 +628,12 @@ async function checkCloudHandy(page, url) {
   await panel.getByText('Handy следует за метрономом', {exact: true}).waitFor();
 
   const setupCount = state => state.paths.filter(path => path === '/hsp/setup').length;
+  const beforeStall = await remote(state => state.playing);
+  assert.ok((await page.request.post(url + '/fixture/handy-cloud/stall', {data:{}})).ok());
+  const afterStall = await remote(state => state.playing && setupCount(state) > setupCount(beforeStall));
+  assert.ok(stopCount(afterStall) > stopCount(beforeStall));
+  assert.equal(await button(page, 'P · Пауза').isEnabled(), true);
+  await remote(state => state.paths.at(-1) === '/hsp/add' && state.playing);
   const beforeRecovery = setupCount(await remote(state => state.playing));
   assert.ok((await page.request.post(loseReply + '?confirm=0', {data: {}})).ok());
   await panel.getByText('Восстанавливаем связь с Handy…', {exact: true}).waitFor();
