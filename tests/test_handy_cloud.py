@@ -1423,6 +1423,63 @@ def test_failed_stop_during_rest_fences_the_next_recovery_play():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('outcome', ['recover', 'pause', 'stop', 'hidden', 'changed', 'no_ack',
+                                     'late', 'unconfirmed', 'no_heartbeat', 'unstable', 'new_device'])
+def test_short_clock_gap_requires_fresh_control_and_stable_unchanged_frames(outcome):
+    async def run():
+        now, remote, cloud = await prepare(ProMockCloud())
+        cloud.arm(True, auto_reconnect=True)
+        cloud.heartbeat(20)
+        context = ('one', 'play')
+        cloud.sync(sample(now[0]) | {'context': context})
+        await cloud.step()
+        assert remote.playing
+        remote.calls.clear()
+        now[0] += .35
+        if outcome == 'unconfirmed':
+            remote.lose_next_hsp_state = True
+        await cloud.step()
+        assert not remote.playing and not remote.points
+        assert [path for _, path, _ in remote.calls][:3] == ['/hsp/stop', '/hsp/flush', '/hsp/state']
+        if outcome == 'unconfirmed':
+            assert cloud.faulted and not cloud.armed
+            return
+        assert cloud.recovering and cloud.clock_challenge
+        token = cloud.clock_challenge
+        if outcome == 'pause':
+            cloud.pause()
+        elif outcome == 'stop':
+            cloud.arm(False)
+        elif outcome == 'hidden':
+            cloud.clock_ack(token, visible=False)
+        elif outcome == 'changed':
+            context = ('one', 'edge_hold')
+        elif outcome == 'new_device':
+            remote.info['fw_version'] = '9.9.9'
+        elif outcome == 'late':
+            now[0] = 103.01
+        for i in range(65):
+            now[0] += .12 if outcome == 'unstable' else .05
+            if outcome != 'no_heartbeat':
+                cloud.heartbeat(20)
+            if outcome not in {'hidden', 'no_heartbeat'}:
+                cloud.clock_ack('stale' if outcome == 'no_ack' else token, visible=True)
+            cloud.sync(sample(now[0]) | {'context': context})
+            await cloud.step()
+            if i == 0:
+                assert not remote.playing
+            if remote.playing:
+                break
+        if outcome == 'recover':
+            assert remote.playing and not cloud.recovering and now[0] < 103
+            assert max(t for t, _ in cloud.stream.points) <= 103
+        else:
+            assert not cloud.armed and not remote.playing
+            assert not any(path == '/hsp/play' for _, path, _ in remote.calls)
+
+    asyncio.run(run())
+
+
 def test_stale_frame_during_unconfirmed_play_disarms_without_a_retry():
     async def run():
         now, remote, cloud = await prepare()

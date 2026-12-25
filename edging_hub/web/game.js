@@ -901,6 +901,9 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
   };
   q('[data-exit]').onclick=()=>back();
   function visibilityChanged() {
+    if (document.visibilityState!=='visible' && frame?.handy_clock_challenge && socket?.readyState===WebSocket.OPEN) {
+      socket.send('handy_not_visible:'+frame.handy_clock_challenge);
+    }
     syncSound(performance.now(), document.visibilityState==='visible' ? undefined : soundFrameLifetime);
     syncMedia();
   }
@@ -947,6 +950,10 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
         lastHeartbeat=now;
       } else if (delivery!==null) {
         connection.send('handy_heartbeat:'+Math.ceil(delivery));
+        if (frame.handy_clock_challenge) {
+          const visible=document.visibilityState==='visible';
+          connection.send((visible?'handy_visible:':'handy_not_visible:')+frame.handy_clock_challenge);
+        }
         lastHeartbeat=now;
       }
     }

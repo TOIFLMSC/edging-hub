@@ -448,6 +448,12 @@ class Session:
     def edge_window(self):
         return self._s.edge_window
 
+    @property
+    def motion_context(self):
+        """Private event identity, stable across tempo ramps but not phase changes."""
+        s = self._s
+        return (self.id, s.phase, s.phase_started, s.edge_window, s.next_task, s.temporary_until, s.pattern)
+
     def use_civet_wait(self, enabled):
         self._civet_wait = bool(enabled)
 

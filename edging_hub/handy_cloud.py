@@ -33,6 +33,7 @@ MAX_SPEED = 250  # Percent per second, covers a full stroke with dwell at 60 BPM
 CLOUD_DEVICE_TIMEOUT = 5.0  # Documented default for device acknowledgements.
 CLOUD_CLOCK_MAX_RTT = .75
 RECOVERY_WINDOW = 20.0
+CLOCK_RESTART_WINDOW = 3.
 RECOVERY_DELAYS = (.0, .75, 1.5)
 REPLACEMENT_LEAD = .12
 START_LEAD = 1.28
@@ -215,12 +216,31 @@ class CloudAPI:
 
 
 @dataclass
+class ClockGuard:
+    context: tuple
+    token: str = field(default_factory=lambda: token_urlsafe(12))
+    visible_until: float = 0.
+    last_frame: float | None = None
+    steady_since: float | None = None
+
+    def observe(self, at):
+        if self.last_frame is None or not 0 < at - self.last_frame <= .10:
+            self.steady_since = at
+        self.last_frame = at
+
+    def ready(self, now):
+        return (now < self.visible_until and self.steady_since is not None
+                and now - self.last_frame <= .10 and self.last_frame - self.steady_since >= .15)
+
+
+@dataclass
 class Recovery:
     deadline: float
     retry_at: float
     attempts: int = 0
     can_start: bool = False
     restored: bool = False
+    guard: ClockGuard | None = None
 
 
 @dataclass(frozen=True)
@@ -453,6 +473,26 @@ class CloudHandy:
         return self.recovery is not None and not self.recovery.restored
 
     @property
+    def clock_guard(self):
+        return self.recovery.guard if self.recovering else None
+
+    @property
+    def clock_challenge(self):
+        return self.clock_guard.token if self.clock_guard else None
+
+    def clock_ack(self, token, *, visible):
+        guard = self.clock_guard
+        if guard and guard.token == token:
+            if visible:
+                guard.visible_until = self.clock() + .75
+            else:
+                self.cancel_clock_restart()
+
+    def cancel_clock_restart(self):
+        if self.clock_guard:
+            self._record_fault(FRAME_EXPIRED)
+
+    @property
     def can_reconnect(self):
         needs_check = self.connection_id is None or self.faulted or self.unconfirmed
         return self.client is not None and needs_check and not self.closed.is_set()
@@ -657,7 +697,10 @@ class CloudHandy:
         if self.armed:
             now = self.clock()
             if now >= self.lease_until:
-                self.arm(False)
+                if self.clock_guard:
+                    self._record_fault(FRAME_EXPIRED)
+                else:
+                    self.arm(False)
             else:
                 self.heartbeat_received = True
                 self.lease_until = now + LEASE
@@ -696,6 +739,8 @@ class CloudHandy:
             self.stop()
 
     def set_stroke(self, stroke):
+        if self.clock_guard and stroke != self.stroke:
+            self._record_fault(FRAME_EXPIRED)
         if stroke != self.stroke and self.prepared_start is not None and self.clock() < self.stream.start_at:
             if self.stream.tail < 0:
                 travel = abs(self.stream.initial - stroke.lower) / MAX_SPEED
@@ -762,6 +807,12 @@ class CloudHandy:
         return self.stopping or self.stream is None or self.stream.generation != self.generation
 
     def sync(self, frame):
+        guard = self.clock_guard
+        if guard:
+            if not frame['moving'] or frame.get('context') != guard.context or not frame.get('ticks'):
+                self._record_fault(FRAME_EXPIRED)
+                return
+            guard.observe(frame['clock'])
         if self.armed and frame['moving']:
             self.frame = frame
         else:
@@ -776,6 +827,8 @@ class CloudHandy:
         now = self.clock()
         if self.recovering and (not self.recovery.can_start or now >= self.recovery.deadline):
             return False
+        if self.clock_guard and not self.clock_guard.ready(now):
+            return False
         stop_at = self.frame.get('stop_at')
         return (now < self.lease_until and now - self.frame['clock'] < FRAME_AGE
                 and (stop_at is None or now < stop_at - POINT_INTERVAL))
@@ -787,6 +840,9 @@ class CloudHandy:
     def _can_keep_reply(self, stream, confirmed):
         if self._frame_stale(stream.generation):
             self._log_frame_delay('motion_reply')
+            if confirmed and stream.points:
+                # step() will fence the old stream before considering a restart.
+                return False
             raise HandyCloudError(FRAME_EXPIRED)
         if self.valid(stream.generation):
             return True
@@ -814,12 +870,16 @@ class CloudHandy:
             await self._stop_remote()
 
     def expire_recovery(self):
-        if self.recovering and self.clock() >= self.recovery.deadline:
+        if self.clock_guard and self.clock() >= min(self.lease_until, self.recovery.deadline):
+            self._record_fault(FRAME_EXPIRED)
+        elif self.recovering and self.clock() >= self.recovery.deadline:
             # The game can revoke motion permission while the network worker is blocked in I/O.
             self._record_fault('Не удалось автоматически переподключить Handy')
 
     def _begin_recovery(self, error):
         now = self.clock()
+        if self.clock_guard:
+            return False  # A second failure cannot extend the short restart window.
         if (not isinstance(error, HandyCloudUnavailable) or not self.auto_reconnect or not self.armed
                 or not self.heartbeat_received or self.frame is None or now >= self.lease_until
                 or self._frame_stale(self.generation)):
@@ -850,7 +910,10 @@ class CloudHandy:
             return False
         recovery.attempts += 1
         try:
-            if not await self._recheck_stop() or not self._can_repair(recovery):
+            if recovery.guard:
+                if not self.stop_confirmed:
+                    raise HandyCloudError(FRAME_EXPIRED)
+            elif not await self._recheck_stop() or not self._can_repair(recovery):
                 return False
             if not (await self.client.request('GET', '/connected')).get('connected'):
                 raise HandyCloudUnavailable('Handy сейчас не подключён к облаку')
@@ -898,6 +961,20 @@ class CloudHandy:
     async def _stop_invalid_stream(self):
         if self._frame_stale(self.stream.generation):
             self._log_frame_delay('stream_check')
+            context = self.frame.get('context')
+            now = self.clock()
+            end = self.frame['clock'] + CLOCK_RESTART_WINDOW
+            if (context and self.auto_reconnect and self.recovery is None and self.heartbeat_received
+                    and now < min(end, self.lease_until) and self.stream.points
+                    and self.stream.frame.get('context') == context and not self.unconfirmed
+                    and self.verify_at is None and not self.frame.get('prepare')):
+                self.stop()
+                attempt = self.recovery = Recovery(end, now, guard=ClockGuard(context))
+                if not await self._stop_remote() and self.recovery is attempt:
+                    self._record_fault(FRAME_EXPIRED)
+                return
+            await self._fault(FRAME_EXPIRED)
+        elif self.clock_guard and self.stream.generation == self.generation:
             await self._fault(FRAME_EXPIRED)
         else:
             await self._stop_remote()

@@ -1,3 +1,5 @@
+import time
+
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
@@ -13,6 +15,7 @@ class MockCloud:
         self.tail = 0
         self.offline = False
         self.lose_next_add_reply = False
+        self.stall_next_add = False
         self.lose_add_readback = False
         self.offline_after_lost_add = False
         self.lose_next_hsp_state = False
@@ -53,6 +56,10 @@ class MockCloud:
             assert body['points'][0]['t'] > self.points[-1]['t']
             self.points.extend(body['points'])
             self.tail = body['tail_point_stream_index']
+            if self.stall_next_add:
+                self.stall_next_add = False
+                # Simulate a blocked game loop just before returning a confirmed write.
+                time.sleep(.36)
             if self.lose_next_add_reply:
                 self.lose_next_add_reply = False
                 self.lose_next_hsp_state = self.lose_add_readback
@@ -81,6 +88,11 @@ class MockCloud:
             self.offline = self.lose_next_hsp_state = False
             return JSONResponse({})
 
+        async def stall(_request):
+            self.stall_next_add = True
+            return JSONResponse({})
+
         app.router.routes.insert(-1, Route('/fixture/handy-cloud', motion))
+        app.router.routes.insert(-1, Route('/fixture/handy-cloud/stall', stall, methods=['POST']))
         app.router.routes.insert(-1, Route('/fixture/handy-cloud/lose-add-reply', lose_reply, methods=['POST']))
         app.router.routes.insert(-1, Route('/fixture/handy-cloud/online', online, methods=['POST']))

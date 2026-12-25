@@ -156,6 +156,8 @@ class LiveGame:
         if kind == 'handy_heartbeat':
             if len(delay) <= 4 and delay.isascii() and delay.isdecimal() and int(delay) <= MAX_BROWSER_DELAY_MS:
                 self.handy.heartbeat(int(delay))
+        elif kind in {'handy_visible', 'handy_not_visible'}:
+            self.handy_cloud.clock_ack(delay, visible=kind == 'handy_visible')
         elif signal in {'handy_audio_unavailable', 'handy_clock_unavailable', 'handy_hidden'}:
             log.info('Handy suspended: signal=%s', signal)
             self.handy.arm(False)
@@ -259,6 +261,11 @@ class LiveGame:
 
     def handy_frame(self, state, now, **options):
         frame = self.meter.motion_frame(now, **options)
+        if self.handy_cloud and self.handy_selected and self.owner in self.tickets:
+            # Internal only. A new controller, event or Civet stream invalidates a restart.
+            link = self.civet_handy_link
+            if not self.civet_handy_lost and (not link or self.civet.stream.state == 'streaming'):
+                frame['context'] = (self.owner, self.game.motion_context, link)
         if state["phase"] in Session.FULL_MOTION_PHASES:
             frame["full"] = True
         return frame
@@ -600,6 +607,9 @@ class LiveGame:
             return self.state
         if cmd.ticket != self.owner:
             raise HTTPException(403,"Доступен только просмотр")
+        if self.handy_cloud and self.handy_cloud.clock_guard and cmd.action in {
+                'E', 'R', 'O', 'confirm_edge', 'confirm_full', 'confirm_ruin_active', 'confirm_lube'}:
+            self.handy_cloud.cancel_clock_restart()
         refill_status = self.refill_status()
         if cmd.action == "civet_refill_done":
             if cmd.command_id in self.civet_refill_commands:
@@ -734,6 +744,8 @@ class LiveGame:
                     civet_hint=(self.civet_hint["purpose"] if self.civet_hint and self.owner == ticket
                                 and now-self.civet_hint["at"] < 2 else None),
                     handy_armed=self.handy.armed and self.owner == ticket,
+                    handy_clock_challenge=(self.handy_cloud.clock_challenge
+                                           if self.handy_cloud and self.owner == ticket else None),
                     handy_reconnect_version=self.handy_reconnect_version if can_reconnect else None,
                     handy_reconnect_pending=bool(reconnect and reconnect.connection_id is None),
                     handy_resume_ready=bool(reconnect and reconnect.connection_id),
