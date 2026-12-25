@@ -112,11 +112,26 @@ class CloudAPI:
         self.add_connection = None
         self.add_lock = Lock()
         self.last_add_at = 0.
+        self.profile_connection = None
+        self.profile_lock = Lock()
+        self.last_profile_at = 0.
 
     async def request(self, method, path, body=None):
         return await asyncio.to_thread(self._request, method, path, body)
 
     def _request(self, method, path, body):
+        # Reuse TLS, never the measurement. A cancelled to_thread GET can still be
+        # draining its socket. Never queue another check or Stop behind that read.
+        if method == 'GET' and path == '/settings/slider' and self.profile_lock.acquire(blocking=False):
+            try:
+                if self.profile_connection is None:
+                    self.profile_connection = HTTPSConnection('www.handyfeeling.com', timeout=1.)
+                if perf_counter() - self.last_profile_at >= HORIZON:
+                    self.profile_connection.close()
+                return self._exchange(self.profile_connection, method, path, body, keep_alive=True)
+            finally:
+                self.last_profile_at = perf_counter()
+                self.profile_lock.release()
         if method == 'PUT' and path == '/hsp/add':
             # Keep the frequent appends warm without blocking Stop or readback behind this socket.
             with self.add_lock:
@@ -420,6 +435,7 @@ class CloudHandy:
         self.lease_until = self.next_write = 0.
         self.verify_at = None
         self.append_readback = None
+        self.profile_read = None
         self.closed = asyncio.Event()
 
     @property
@@ -662,6 +678,8 @@ class CloudHandy:
             self.frame = None
             if self.append_readback is not None:
                 self.append_readback.cancel()
+            if self.profile_read is not None:
+                self.profile_read.cancel()
             if self.stream is not None:
                 self.message = 'Останавливаем Handy…'
 
@@ -765,6 +783,7 @@ class CloudHandy:
 
     def _can_keep_reply(self, stream, confirmed):
         if self._frame_stale(stream.generation):
+            self._log_frame_delay('motion_reply')
             raise HandyCloudError(FRAME_EXPIRED)
         if self.valid(stream.generation):
             return True
@@ -865,8 +884,15 @@ class CloudHandy:
             recovery.retry_at = self.clock() + RECOVERY_DELAYS[min(recovery.attempts, len(RECOVERY_DELAYS) - 1)]
         return False
 
+    def _log_frame_delay(self, source):
+        now = self.clock()
+        log.warning('Handy invalid frame source=%s age_ms=%.0f lease_left_ms=%.0f buffer_left_ms=%.0f',
+                    source, (now - self.frame['clock']) * 1000, (self.lease_until - now) * 1000,
+                    (self.stream.points[-1][0] - now) * 1000 if self.stream.points else 0)
+
     async def _stop_invalid_stream(self):
         if self._frame_stale(self.stream.generation):
+            self._log_frame_delay('stream_check')
             await self._fault(FRAME_EXPIRED)
         else:
             await self._stop_remote()
@@ -1069,6 +1095,20 @@ class CloudHandy:
     def _planned_stroke(self, frame):
         return self.full_stroke if frame.get('full') else self.stroke
 
+    async def _profile_for_write(self, stream, buffered_until):
+        try:
+            return await self.read_pro_slider(self.client)
+        except HandyCloudUnavailable as exc:
+            # One transport retry for this read only, inside the original deadline.
+            # Never retry an explicit device error, a write or an ambiguous Play.
+            now = self.clock()
+            if (not isinstance(exc.__cause__, (OSError, HTTPException)) or buffered_until is None
+                    or not self.valid(stream.generation) or self.stream is not stream
+                    or min(buffered_until, self.lease_until) - now < max(.20, 2 * stream.rtt)):
+                raise
+            log.warning('Handy retrying profile GET buffer_left_ms=%.0f', (buffered_until - now) * 1000)
+            return await self.read_pro_slider(self.client)
+
     async def _send(self, initial=None):
         stream = self.stream
         if self.device_version and self.device_version[1] in HANDY_PRO_MODELS:
@@ -1082,15 +1122,22 @@ class CloudHandy:
                         and not self._replace_buffer(stream, self.frame, now, end)):
                     return
                 remaining = max(0., buffered_until - now)
+            read = self.profile_read = asyncio.create_task(self._profile_for_write(stream, buffered_until))
             try:
                 async with asyncio.timeout(remaining):
-                    pro_slider = await self.read_pro_slider(self.client)
+                    pro_slider = await read
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling() or self.generation == stream.generation:
+                    raise
+                return
             except (TimeoutError, HandyCloudError) as exc:
                 if self.stream is not stream or not self.valid(stream.generation):
                     return
                 if isinstance(exc, TimeoutError):
                     raise HandyCloudUnavailable('Не удалось вовремя сверить параметры привода Handy') from exc
                 raise
+            finally:
+                self.profile_read = None
             if (self.stream is not stream or not self.valid(stream.generation)
                     or initial is not None and stream.start_at is not None
                     and self.frame.get('start_at') != stream.start_at):
@@ -1101,6 +1148,7 @@ class CloudHandy:
                 raise HandyCloudUnavailable('Handy исчерпал буфер движения')
         frame = self.frame
         if frame.get('prepare'):
+            self._log_frame_delay('prepare')
             raise HandyCloudError(FRAME_EXPIRED)
         requested_stroke = self.stroke
         stroke = self._planned_stroke(frame)

@@ -17,6 +17,23 @@ from edging_hub.store import Store
 from test_session import preset, start
 
 
+def test_idle_civet_tick_skips_account_lookup_but_never_bypasses_authorization(tmp_path):
+    capture = CivetCapture(tmp_path/'civet.db', SimulatedTransport())
+    live = LiveGame(Store(tmp_path/'hub.db'), civet=capture)
+    checks = []
+    live.owner = live.connect(lambda: checks.append(1) or False)
+    live.state = {'phase': 'edge_ready'}
+    live.apply_civet(10.)
+    assert not checks
+    capture.candidates.append({'purpose': 'edge'})
+    live.apply_civet(11.)
+    assert checks == [1] and not capture.candidates
+    capture.run = object()
+    live.state['civet_wait'] = True
+    live.apply_civet(12.)
+    assert checks == [1, 1] and live.civet_wait_since is None
+
+
 def test_sensor_confirmation_obeys_current_edge_window(tmp_path):
     p = preset("denial", edges=1, ruins=0, full=0, interval=80, rest=0)
     game, _ = start(tmp_path, p)

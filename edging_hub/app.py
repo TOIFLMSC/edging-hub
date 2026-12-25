@@ -1,5 +1,6 @@
 from pathlib import Path
 import asyncio
+import logging
 import os
 import sqlite3
 from collections import OrderedDict
@@ -79,10 +80,19 @@ def create_app(path: Path, *, telegram=None, handy_output=None, handy_cloud=None
             telegram.catalog()  # Resume refreshes for an already cached account.
 
         async def drive():
+            previous = perf_counter()
             while True:
+                started = perf_counter()
                 if civet is not None:
                     civet.stream.poll()
                 live.tick()
+                if handy_cloud is not None and live.handy_selected:
+                    elapsed = perf_counter() - started
+                    if started - previous >= .15 or elapsed >= .15:
+                        logging.getLogger(__name__).warning(
+                            'Handy slow game clock interval_ms=%.0f tick_ms=%.0f',
+                            (started - previous) * 1000, elapsed * 1000)
+                previous = started
                 await asyncio.sleep(.025)
         civet_stop = asyncio.Event()
         if civet is not None:

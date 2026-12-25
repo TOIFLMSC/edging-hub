@@ -432,13 +432,18 @@ class LiveGame:
 
     def apply_civet(self, now):
         capture = self.civet
+        waiting = self.state["phase"] == "edge_ready" and self.state.get("civet_wait") and capture.run
+        # The driver already polls the transport every tick. Avoid a blocking
+        # account lookup when there is no decision or fallback to authorize.
+        if not capture.candidates and not waiting:
+            self.civet_wait_since = None
+            return
         check = self.owner_checks.get(self.owner)
         if self.owner not in self.tickets or (check is not None and not check()):
             capture.candidates.clear()
             return
-        phase = self.state["phase"]
         status = capture.stream.status()
-        if phase == "edge_ready" and self.state.get("civet_wait") and capture.run:
+        if waiting:
             if self.civet_wait_since is None:
                 self.civet_wait_since = now
             if (self.handy_selected and (status["state"] != "streaming" or now-self.civet_wait_since >= 10)

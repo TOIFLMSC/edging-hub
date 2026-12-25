@@ -380,6 +380,70 @@ def test_handy_pro_disarms_if_device_settings_change(phase):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('case', ['transient', 'changed', 'offline', 'late', 'twice'])
+def test_pro_refill_retries_only_a_safe_read_inside_the_buffer(case):
+    async def run():
+        now, remote, cloud = await prepare(ProMockCloud())
+        await cloud.step()
+        now[0] += 1.7 if case == 'late' else .4
+        cloud.heartbeat()
+        cloud.sync(sample(now[0]))
+        request = remote.request
+        reads = []
+        remote.calls.clear()
+
+        async def unreliable(method, path, body=None):
+            if path == '/settings/slider':
+                reads.append(path)
+                if case == 'offline':
+                    raise HandyCloudUnavailable('offline')
+                if len(reads) == 1 or case == 'twice':
+                    raise HandyCloudUnconfirmed('lost GET') from TimeoutError()
+                if case == 'changed':
+                    remote.settings['x_max_speed'] = 800
+            return await request(method, path, body)
+
+        remote.request = unreliable
+        await cloud.step()
+        assert len(reads) == (1 if case in {'late', 'offline'} else 2)
+        writes = [path for _, path, _ in remote.calls if path in {'/hsp/play', '/hsp/add'}]
+        if case == 'transient':
+            assert remote.playing and writes == ['/hsp/add'] and not cloud.recovering
+        else:
+            assert not remote.playing and not writes and cloud.faulted
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('action', ['pause', 'disarm'])
+def test_stop_preempts_blocked_pro_read_without_waiting_for_reply(action):
+    async def run():
+        now, remote, cloud = await prepare(ProMockCloud())
+        await cloud.step()
+        now[0] += .4
+        cloud.heartbeat()
+        cloud.sync(sample(now[0]))
+        remote.hold_profile_read()
+        remote.calls.clear()
+        pending = asyncio.create_task(cloud.step())
+        try:
+            await asyncio.wait_for(remote.profile_read_started.wait(), 1)
+            if action == 'pause':
+                cloud.pause()
+            else:
+                cloud.arm(False)
+            done, _ = await asyncio.wait([pending], timeout=.3)
+            assert done, 'stop blocked on profile GET'
+            await pending
+            assert [path for _, path, _ in remote.calls] == ['/hsp/stop', '/hsp/flush', '/hsp/state']
+            assert not remote.playing and cloud.stop_confirmed and not cloud.recovering
+        finally:
+            remote.release_profile_read.set()
+            await pending
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('phase', ['cutoff_covered', 'timeout', 'cloud_error', 'preparing', 'prepared'])
 def test_handy_pro_can_resume_after_pause_cancels_a_profile_read(phase):
     async def run():
@@ -1751,6 +1815,14 @@ def test_cloud_reuses_the_add_connection_without_sharing_it_with_stop(monkeypatc
         await api.request('PUT', '/hsp/add', {'points': []})
         await api.request('PUT', '/hsp/stop')
         assert len(opened) == 2 and sent[0][0] is sent[1][0] and sent[2][0] is not sent[0][0]
+        await api.request('GET', '/settings/slider')
+        await api.request('GET', '/settings/slider')
+        assert len(opened) == 3 and sent[3][0] is sent[4][0] is opened[2]
+        # A concurrent watcher (or a cancelled read still in a thread) cannot block a fresh read.
+        with api.profile_lock:
+            await asyncio.wait_for(api.request('GET', '/settings/slider'), 1)
+            await asyncio.wait_for(api.request('PUT', '/hsp/stop'), 1)
+        assert len(opened) == 5 and sent[5][0] is opened[3] and sent[6][0] is opened[4]
 
     monkeypatch.setattr('edging_hub.handy_cloud.HTTPSConnection', lambda *_args, **_options: Connection())
     asyncio.run(run())
