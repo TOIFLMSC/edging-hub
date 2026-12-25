@@ -32,6 +32,7 @@ export function handyPanel(api, {session, stop, onLimit, onMode, managed = false
   form.onsubmit = event => event.preventDefault();
   let data, loading, running = false, armed = false, values, pending, saving;
   let reconnectVersion = null, reconnecting = false, resumeReady = false;
+  let awaitingVersion = null;
   let manual = false, stoppedInGame = false;
   const canUse = () => Boolean(data?.mock || data?.ready);
   const usesHandy = () => canUse() && (managed ? Boolean(data?.device && !manual) : enable.checked);
@@ -207,7 +208,9 @@ export function handyPanel(api, {session, stop, onLimit, onMode, managed = false
     status.textContent = '';
     try {
       await saving;
+      let succeeded = true;
       const current = await reconnect(scope).catch(err => {
+        succeeded = false;
         if (scope.game) status.textContent = err.message;
         connection.textContent = err.message;
         return api('handy').catch(() => null);
@@ -216,7 +219,9 @@ export function handyPanel(api, {session, stop, onLimit, onMode, managed = false
       data = current;
       renderStroke();
       enable.checked = false;
-      if (data.ready) connection.textContent = data.message;
+      // HTTP can finish before the game socket supplies the new resume binding.
+      if (scope.game && succeeded && scope.version === reconnectVersion) awaitingVersion = scope.version;
+      if (data.ready && (!scope.game || resumeReady)) connection.textContent = data.message;
       renderLimit();
       renderMode();
       announceMode();
@@ -249,12 +254,13 @@ export function handyPanel(api, {session, stop, onLimit, onMode, managed = false
   }
 
   return {form, load, confirmedOptions, pendingSave: () => saving,
-    reconnectPending: () => reconnecting,
+    reconnectPending: () => reconnecting || awaitingVersion !== null,
     startOptions, usesHandy, expectsDevice: () => managed && Boolean(data?.device && !manual),
     updateGame(isRunning, isArmed, message, reach, version, canResume) {
       running = isRunning;
       armed = isArmed;
       reconnectVersion = version;
+      if (version !== awaitingVersion) awaitingVersion = null;
       resumeReady = canResume;
       if (!running) stoppedInGame = false;
       if (!reconnecting && data?.cloud && message && connection.textContent !== message) {

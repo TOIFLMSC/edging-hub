@@ -96,6 +96,7 @@ class LiveGame:
         self.handy_wait_from = self.handy_start_at = None
         if handy_cloud is not None:
             handy_cloud.set_stroke(settings.handy_stroke)
+            handy_cloud.check_clock_context = self.check_clock_context
         self.set_repost_target(settings.telegram_repost)
 
     def set_repost_target(self, target):
@@ -259,13 +260,31 @@ class LiveGame:
             self.release_handy_wait(start_at)
         return True
 
+    def clock_context(self):
+        if (self.owner not in self.tickets or not self.handy_selected
+                or self.access_revoked or self.civet_handy_lost):
+            return None
+        sensor = None
+        if self.civet:
+            stream = self.civet.stream
+            stream.poll()
+            peer = self.browser_civet_peer()
+            if self.civet_browser and (self.civet_handy_link or peer):
+                if not self.civet_handy_link or self.browser_civet_link(self.owner) != self.civet_handy_link:
+                    return None
+            elif stream.state not in {'streaming', 'disconnected'}:
+                return None
+            sensor = (peer, stream.state, stream.generation, stream.gaps)
+        return self.owner, self.game.motion_context, sensor
+
+    def check_clock_context(self, context):
+        return self.clock_context() == context
+
     def handy_frame(self, state, now, **options):
         frame = self.meter.motion_frame(now, **options)
-        if self.handy_cloud and self.handy_selected and self.owner in self.tickets:
+        if self.handy_cloud:
             # Internal only. A new controller, event or Civet stream invalidates a restart.
-            link = self.civet_handy_link
-            if not self.civet_handy_lost and (not link or self.civet.stream.state == 'streaming'):
-                frame['context'] = (self.owner, self.game.motion_context, link)
+            frame['context'] = self.clock_context()
         if state["phase"] in Session.FULL_MOTION_PHASES:
             frame["full"] = True
         return frame

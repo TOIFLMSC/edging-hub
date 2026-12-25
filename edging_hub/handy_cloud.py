@@ -456,6 +456,7 @@ class CloudHandy:
         self.verify_at = None
         self.append_readback = None
         self.profile_read = None
+        self.check_clock_context = None
         self.closed = asyncio.Event()
 
     @property
@@ -808,6 +809,13 @@ class CloudHandy:
 
     def sync(self, frame):
         guard = self.clock_guard
+        if (frame['moving'] and self.frame and self.frame.get('context') and self.stream
+                and self.stream.points and self._frame_stale(self.stream.generation)):
+            # The driver can wake before the motor worker. Do not erase evidence
+            # of the gap or convert it to an ordinary buffer underrun.
+            if guard or self.frame.get('context') != frame.get('context'):
+                self._record_fault(FRAME_EXPIRED)
+            return
         if guard:
             if not frame['moving'] or frame.get('context') != guard.context or not frame.get('ticks'):
                 self._record_fault(FRAME_EXPIRED)
@@ -827,8 +835,12 @@ class CloudHandy:
         now = self.clock()
         if self.recovering and (not self.recovery.can_start or now >= self.recovery.deadline):
             return False
-        if self.clock_guard and not self.clock_guard.ready(now):
-            return False
+        guard = self.clock_guard
+        if guard:
+            if self.check_clock_context and not self.check_clock_context(guard.context):
+                return False
+            if not guard.ready(now):
+                return False
         stop_at = self.frame.get('stop_at')
         return (now < self.lease_until and now - self.frame['clock'] < FRAME_AGE
                 and (stop_at is None or now < stop_at - POINT_INTERVAL))

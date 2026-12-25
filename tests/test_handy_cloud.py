@@ -1077,6 +1077,13 @@ def test_scheduled_cutoff_does_not_disarm_if_the_next_phase_is_already_moving():
     asyncio.run(run())
 
 
+def drive_between_cloud_steps(live, now, at):
+    # Simulate a healthy 25 ms game clock separately from the slower HTTP worker.
+    while now[0] + .025 < at:
+        now[0] += .025
+        live.tick()
+
+
 def test_live_waits_for_cloud_then_uses_one_clock_for_the_first_beat(tmp_path, monkeypatch):
     async def run():
         now, remote, cloud = await prepare()
@@ -1096,6 +1103,7 @@ def test_live_waits_for_cloud_then_uses_one_clock_for_the_first_beat(tmp_path, m
         assert live.view(ticket)['beat']['moving'] is False
 
         async def tick(at):
+            drive_between_cloud_steps(live, now, at)
             now[0] = at
             live.handy_signal(ticket, 'handy_heartbeat:320')
             live.tick()
@@ -1131,6 +1139,7 @@ def test_live_reconnects_a_lost_stream_without_pausing_until_retries_fail(tmp_pa
                                     handy=True, handy_stroke=cloud.stroke, handy_connection=cloud.connection_id))['id']
 
         async def tick(at):
+            drive_between_cloud_steps(live, now, at)
             now[0] = max(now[0], at)
             live.handy_signal(ticket, 'handy_heartbeat:20')
             live.tick()
@@ -1355,6 +1364,7 @@ def test_recovery_during_prepare_preserves_the_shared_first_beat(tmp_path, monke
         remote.before = miss_first_read
 
         async def tick(at):
+            drive_between_cloud_steps(live, now, at)
             now[0] = at
             live.handy_signal(ticket, 'handy_heartbeat:20')
             live.tick()
@@ -1424,7 +1434,8 @@ def test_failed_stop_during_rest_fences_the_next_recovery_play():
 
 
 @pytest.mark.parametrize('outcome', ['recover', 'pause', 'stop', 'hidden', 'changed', 'no_ack',
-                                     'late', 'unconfirmed', 'no_heartbeat', 'unstable', 'new_device'])
+                                     'late', 'unconfirmed', 'no_heartbeat', 'unstable', 'new_device',
+                                     'tick_first', 'civet_drop'])
 def test_short_clock_gap_requires_fresh_control_and_stable_unchanged_frames(outcome):
     async def run():
         now, remote, cloud = await prepare(ProMockCloud())
@@ -1435,7 +1446,10 @@ def test_short_clock_gap_requires_fresh_control_and_stable_unchanged_frames(outc
         await cloud.step()
         assert remote.playing
         remote.calls.clear()
-        now[0] += .35
+        now[0] += 1.9 if outcome == 'tick_first' else .35
+        if outcome == 'tick_first':
+            cloud.heartbeat(20)
+            cloud.sync(sample(now[0]) | {'context': context})
         if outcome == 'unconfirmed':
             remote.lose_next_hsp_state = True
         await cloud.step()
@@ -1456,13 +1470,18 @@ def test_short_clock_gap_requires_fresh_control_and_stable_unchanged_frames(outc
             context = ('one', 'edge_hold')
         elif outcome == 'new_device':
             remote.info['fw_version'] = '9.9.9'
+        elif outcome == 'civet_drop':
+            async def drop(path):
+                if path == '/hsp/setup':
+                    cloud.check_clock_context = lambda _: False
+            remote.before = drop
         elif outcome == 'late':
             now[0] = 103.01
         for i in range(65):
             now[0] += .12 if outcome == 'unstable' else .05
             if outcome != 'no_heartbeat':
                 cloud.heartbeat(20)
-            if outcome not in {'hidden', 'no_heartbeat'}:
+            if outcome not in {'hidden', 'no_heartbeat', 'tick_first'}:
                 cloud.clock_ack('stale' if outcome == 'no_ack' else token, visible=True)
             cloud.sync(sample(now[0]) | {'context': context})
             await cloud.step()

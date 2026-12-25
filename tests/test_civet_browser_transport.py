@@ -13,6 +13,7 @@ from edging_hub.civet.browser import BrowserConnection, BrowserHello, BrowserTra
 from edging_hub.civet.capture import CivetCapture
 from edging_hub.civet.protocol import RESET_BASELINE, reporting_command
 from edging_hub.civet.stream import Sample
+from edging_hub.civet.transport import SimulatedTransport
 from edging_hub.handy_cloud import CloudHandy
 from edging_hub.live import Command, GAME_UI_PROTOCOL, LiveGame
 from edging_hub.presets import Preset
@@ -120,6 +121,31 @@ def test_browser_civet_game_loses_handy_and_does_not_restart_on_recovery(tmp_pat
             assert app.state.live.state["phase"] == "paused"
             assert not app.state.live.handy.armed and output.position is None
             assert app.state.live.view(ticket)["civet_handy_lost"]
+
+
+@pytest.mark.parametrize("source", ["browser", "native"])
+def test_clock_guard_rechecks_sensor_between_game_ticks(tmp_path, source):
+    store = Store(tmp_path / "hub.sqlite3")
+    preset = store.save(Preset(name="Clock test", warmup_enabled=False))
+    transport = BrowserTransport() if source == "browser" else SimulatedTransport()
+    capture = CivetCapture(tmp_path / "civet.sqlite3", transport)
+    cloud = CloudHandy()
+    live = LiveGame(store, handy_cloud=cloud, civet=capture)
+    ticket = live.connect()
+    live.command(Command(ticket=ticket, action="play", command_id="play", preset=preset["id"]))
+    live.handy_selected = True
+    if source == "browser":
+        peer = transport.peer = BrowserConnection(None, BrowserHello(ticket=ticket, device="fixture-civet"))
+        live.civet_handy_link = (peer, capture.stream.gaps)
+    capture.stream.state = "streaming"
+    capture.stream.sample = Sample(capture.stream.clock(), 1, 1, 7.9, "fresh")
+    context = live.clock_context()
+    assert context and cloud.check_clock_context(context)
+    if source == "browser":
+        peer.drop()
+    else:
+        capture.stream.generation += 1
+    assert not cloud.check_clock_context(context)
 
 
 @pytest.mark.parametrize("rearming", [False, True])
