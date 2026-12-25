@@ -416,13 +416,19 @@ def test_pro_refill_retries_only_a_safe_read_inside_the_buffer(case):
 
 
 @pytest.mark.parametrize('action', ['pause', 'disarm'])
-def test_stop_preempts_blocked_pro_read_without_waiting_for_reply(action):
+@pytest.mark.parametrize('phase', ['prepare', 'refill', 'repair'])
+def test_stop_preempts_blocked_pro_read_without_waiting_for_reply(action, phase):
     async def run():
         now, remote, cloud = await prepare(ProMockCloud())
-        await cloud.step()
-        now[0] += .4
-        cloud.heartbeat()
-        cloud.sync(sample(now[0]))
+        if phase != 'prepare':
+            await cloud.step()
+            now[0] += .4
+            cloud.heartbeat()
+            cloud.sync(sample(now[0]))
+        if phase == 'repair':
+            cloud.auto_reconnect = True
+            assert cloud._begin_recovery(HandyCloudUnavailable('offline'))
+            assert cloud.frame is None
         remote.hold_profile_read()
         remote.calls.clear()
         pending = asyncio.create_task(cloud.step())
@@ -435,7 +441,10 @@ def test_stop_preempts_blocked_pro_read_without_waiting_for_reply(action):
             done, _ = await asyncio.wait([pending], timeout=.3)
             assert done, 'stop blocked on profile GET'
             await pending
-            assert [path for _, path, _ in remote.calls] == ['/hsp/stop', '/hsp/flush', '/hsp/state']
+            paths = [path for _, path, _ in remote.calls]
+            if phase == 'refill':
+                assert paths == ['/hsp/stop', '/hsp/flush', '/hsp/state']
+            assert not {'/hsp/setup', '/hsp/add', '/hsp/play'}.intersection(paths)
             assert not remote.playing and cloud.stop_confirmed and not cloud.recovering
         finally:
             remote.release_profile_read.set()

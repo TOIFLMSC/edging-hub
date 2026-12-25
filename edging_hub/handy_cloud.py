@@ -665,6 +665,9 @@ class CloudHandy:
 
     def arm(self, enabled, *, auto_reconnect=False):
         self.stop()
+        # During repair there may be no active frame for stop() to invalidate.
+        if self.profile_read is not None:
+            self.profile_read.cancel()
         self.armed = enabled and self.available
         self.auto_reconnect = self.armed and auto_reconnect
         self.recovery = None
@@ -864,16 +867,18 @@ class CloudHandy:
             if native != self.native_stroke:
                 raise HandyCloudError('Аппаратный ход изменился. Проверьте границы и подключите Handy заново')
             if self.device_version[1] in HANDY_PRO_MODELS:
-                if await self.read_pro_slider(self.client) != self.pro_slider:
-                    raise HandyCloudError('Параметры привода Handy изменились. Подключите его заново')
+                observed = await self._worker_profile()
                 if not self._can_repair(recovery):
                     return False
+                if observed != self.pro_slider:
+                    raise HandyCloudError('Параметры привода Handy изменились. Подключите его заново')
             self.validate_stroke(self.stroke)
             await self._sync_device_clock(self.client)
             if not self._can_repair(recovery):
                 return False
         except HandyCloudUnavailable as exc:
-            log.warning('Handy recovery attempt %d failed: %s', recovery.attempts, exc)
+            if self.recovery is recovery:
+                log.warning('Handy recovery attempt %d failed: %s', recovery.attempts, exc)
         except HandyCloudError as exc:
             if self.recovery is recovery:
                 await self._fault(str(exc))
@@ -1007,7 +1012,7 @@ class CloudHandy:
         if self.envelope and self.native_stroke.length_mm is None:
             raise HandyCloudError('Handy не вернул длину аппаратного хода')
         if self.device_version and self.device_version[1] in HANDY_PRO_MODELS:
-            pro_slider = await self.read_pro_slider(self.client)
+            pro_slider = await self._worker_profile()
             if not self.valid(generation):
                 return
             if pro_slider != self.pro_slider:
@@ -1095,6 +1100,19 @@ class CloudHandy:
     def _planned_stroke(self, frame):
         return self.full_stroke if frame.get('full') else self.stroke
 
+    async def _worker_profile(self, stream=None, buffered_until=None):
+        # Only the serialized motor worker owns this task. The independent
+        # watcher cannot overwrite it, and no motion write is ever cancelled.
+        self.profile_read = asyncio.create_task(self._profile_for_write(stream, buffered_until))
+        try:
+            return await self.profile_read
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+            raise HandyCloudUnavailable('Проверка привода отменена') from None
+        finally:
+            self.profile_read = None
+
     async def _profile_for_write(self, stream, buffered_until):
         try:
             return await self.read_pro_slider(self.client)
@@ -1122,22 +1140,15 @@ class CloudHandy:
                         and not self._replace_buffer(stream, self.frame, now, end)):
                     return
                 remaining = max(0., buffered_until - now)
-            read = self.profile_read = asyncio.create_task(self._profile_for_write(stream, buffered_until))
             try:
                 async with asyncio.timeout(remaining):
-                    pro_slider = await read
-            except asyncio.CancelledError:
-                if asyncio.current_task().cancelling() or self.generation == stream.generation:
-                    raise
-                return
+                    pro_slider = await self._worker_profile(stream, buffered_until)
             except (TimeoutError, HandyCloudError) as exc:
                 if self.stream is not stream or not self.valid(stream.generation):
                     return
                 if isinstance(exc, TimeoutError):
                     raise HandyCloudUnavailable('Не удалось вовремя сверить параметры привода Handy') from exc
                 raise
-            finally:
-                self.profile_read = None
             if (self.stream is not stream or not self.valid(stream.generation)
                     or initial is not None and stream.start_at is not None
                     and self.frame.get('start_at') != stream.start_at):
