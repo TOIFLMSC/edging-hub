@@ -740,7 +740,7 @@ class CloudHandy:
             self.stop()
 
     def set_stroke(self, stroke):
-        if self.clock_guard and stroke != self.stroke:
+        if stroke != self.stroke and (self.clock_guard or self._clock_gap()):
             self._record_fault(FRAME_EXPIRED)
         if stroke != self.stroke and self.prepared_start is not None and self.clock() < self.stream.start_at:
             if self.stream.tail < 0:
@@ -807,13 +807,16 @@ class CloudHandy:
             return False
         return self.stopping or self.stream is None or self.stream.generation != self.generation
 
+    def _clock_gap(self):
+        return bool(self.frame and 'context' in self.frame and self.stream
+                    and self.stream.points and self._frame_stale(self.stream.generation))
+
     def sync(self, frame):
         guard = self.clock_guard
-        if (frame['moving'] and self.frame and self.frame.get('context') and self.stream
-                and self.stream.points and self._frame_stale(self.stream.generation)):
+        if frame['moving'] and self._clock_gap():
             # The driver can wake before the motor worker. Do not erase evidence
             # of the gap or convert it to an ordinary buffer underrun.
-            if guard or self.frame.get('context') != frame.get('context'):
+            if guard or not self.frame['context'] or self.frame['context'] != frame.get('context'):
                 self._record_fault(FRAME_EXPIRED)
             return
         if guard:
@@ -979,6 +982,7 @@ class CloudHandy:
             if (context and self.auto_reconnect and self.recovery is None and self.heartbeat_received
                     and now < min(end, self.lease_until) and self.stream.points
                     and self.stream.frame.get('context') == context and not self.unconfirmed
+                    and self.stream.requested_stroke == self.stroke
                     and self.verify_at is None and not self.frame.get('prepare')):
                 self.stop()
                 attempt = self.recovery = Recovery(end, now, guard=ClockGuard(context))

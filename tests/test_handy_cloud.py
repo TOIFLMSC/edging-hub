@@ -1433,6 +1433,46 @@ def test_failed_stop_during_rest_fences_the_next_recovery_play():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('when', ['before_gap', 'during_gap'])
+def test_unconfirmed_stroke_change_blocks_clock_restart(when):
+    async def run():
+        now, remote, cloud = await prepare(ProMockCloud())
+        cloud.arm(True, auto_reconnect=True)
+        cloud.heartbeat(20)
+        cloud.sync(sample(now[0]) | {'context': ('one', 'play')})
+        await cloud.step()
+        assert remote.playing
+        if when == 'during_gap':
+            now[0] += .35
+        cloud.set_stroke(StrokeRange(lower=10, upper=95))
+        if when == 'before_gap':
+            now[0] += .35
+        await cloud.step()
+        assert not remote.playing and cloud.faulted and not cloud.armed
+        assert cloud.recovery is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('next_context', [None, ('one', 'play')])
+def test_missing_sensor_context_cannot_turn_clock_gap_into_network_restart(next_context):
+    async def run():
+        now, remote, cloud = await prepare(ProMockCloud())
+        cloud.arm(True, auto_reconnect=True)
+        cloud.heartbeat(20)
+        cloud.sync(sample(now[0]) | {'context': None})
+        await cloud.step()
+        assert remote.playing
+        now[0] += 1.9
+        cloud.heartbeat(20)
+        cloud.sync(sample(now[0]) | {'context': next_context})
+        await cloud.step()
+        assert not remote.playing and cloud.faulted and not cloud.armed
+        assert cloud.recovery is None
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('outcome', ['recover', 'pause', 'stop', 'hidden', 'changed', 'no_ack',
                                      'late', 'unconfirmed', 'no_heartbeat', 'unstable', 'new_device',
                                      'tick_first', 'civet_drop'])
