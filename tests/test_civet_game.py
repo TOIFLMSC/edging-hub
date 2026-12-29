@@ -6,6 +6,7 @@ import pytest
 from fastapi import HTTPException
 
 from handy_fixture import MockHandy
+from edging_hub.civet.browser import BrowserConnection, BrowserHello
 from edging_hub.civet.capture import CivetCapture
 from edging_hub.civet.detectors import Parameters
 from edging_hub.civet.refill import Refill
@@ -159,7 +160,7 @@ def test_early_stop_requires_separate_clearance_and_does_not_rearm(tmp_path,monk
 
 @pytest.mark.parametrize('blind,outcome', [
     (True,'signal'), (False,'signal'), (True,'limit'), (False,'limit'),
-    (False,'confirm_edge'), (False,'E'), (False,'fault'), (False,'pause'),
+    (False,'confirm_edge'), (False,'E'), (False,'fault'), (False,'pause'), (False,'browser_loss'),
 ])
 def test_handy_wait_safety_deadline(tmp_path,monkeypatch,blind,outcome):
     monkeypatch.setattr("edging_hub.session.Random", lambda: Random(4))
@@ -196,6 +197,16 @@ def test_handy_wait_safety_deadline(tmp_path,monkeypatch,blind,outcome):
             transport.connection.notify(packet)
             live.tick()
         assert live.handy.armed and not live.state.get('civet_fallback')
+        if outcome == 'browser_loss':
+            live.civet_browser = True
+            peer = transport.peer = BrowserConnection(None, BrowserHello(ticket=owner, device='fixture-civet'))
+            live.civet_handy_link = (peer, capture.stream.gaps)
+            peer.drop()
+            transport.connection.drop()
+            result = live.command(Command(ticket=owner,command_id='race',action='confirm_edge',game=live.game.id))
+            assert result['phase']=='paused' and live.civet_handy_lost and not live.handy.armed
+            await capture.stream.close()
+            return
         if outcome == 'signal':
             transport.connection.drop()
             live.tick()

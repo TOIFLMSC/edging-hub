@@ -561,6 +561,9 @@ class LiveGame:
         now = perf_counter()
         received_ns = round(now * 1_000_000_000)
         # A manual confirmation can arrive between the deadline and the next tick.
+        if (self.civet_wait_since is not None and self.state["phase"] == "edge_ready"
+                and action not in {"stop_session", "revoke_access"} and self.stop_after_civet_loss(now)):
+            return self.sync(self.game.handle(str(uuid4()), "system_pause", at=self.game_time(now)), now)
         guarded = self.enforce_civet_wait(self.state, now)
         if guarded is not self.state:
             self.sync(guarded, now)
