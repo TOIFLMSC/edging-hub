@@ -237,7 +237,10 @@ class Engine:
         elif kind == 'retire':
             self.halt()
             if self.cloud:
-                await self.cloud.wait_for_stop()
+                # The final outstanding PUT may trigger *another* Stop/Flush at
+                # timeout + horizon after its reply. The worker owns the outer deadline.
+                while self.cloud._stop_pending():
+                    await asyncio.sleep(.05)
                 return self.cloud.stop_confirmed
             return True
         elif kind == 'snapshot':

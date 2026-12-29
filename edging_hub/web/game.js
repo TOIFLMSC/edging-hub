@@ -1029,6 +1029,10 @@ export function openGame(main, preset, remote, back, showResult, notifyRepost, g
     connection.onclose=event=>{
       if (socket!==connection || disposed) return;
       if(local.active){
+        if(event.code===1008){
+          void local.revoked();
+          return;
+        }
         if(!sleeping)retry=setTimeout(connect,1200);
         return;
       }

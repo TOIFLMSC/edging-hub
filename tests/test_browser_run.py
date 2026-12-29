@@ -1,3 +1,4 @@
+import asyncio
 import json
 from contextlib import closing
 from random import Random
@@ -116,3 +117,44 @@ def test_engine_parity_over_first_99_seconds(tmp_path):
 def test_timeout_decode_in_shared_transport():
     with pytest.raises(HandyCloudUnconfirmed):
         CloudAPI.decode('/hsp/add',{'error':{'code':1002}},1.,1.5)
+
+
+def test_retire_waits_for_recheck_after_a_late_failed_write():
+    from edging_hub.handy_cloud import CloudHandy
+    from tests.cloud_handy_fixture import MockCloud
+
+    async def run():
+        now = [100.]
+        remote = MockCloud()
+        cloud = CloudHandy(clock=lambda:now[0])
+        cloud.client = remote
+        engine = Engine.__new__(Engine)
+        engine.cloud = cloud
+        engine.halt = lambda:cloud.arm(False)
+        cloud.stream = object()
+        blocked = asyncio.Event()
+
+        async def before(path):
+            if path == '/hsp/play':
+                await blocked.wait()
+                raise HandyCloudUnconfirmed('lost')
+
+        remote.before = before
+        put = asyncio.create_task(cloud._motion_request('/hsp/play',{}))
+        retiring = asyncio.create_task(engine.message(dict(type='retire')))
+        await asyncio.sleep(0)
+        now[0] += .9
+        blocked.set()
+        with pytest.raises(HandyCloudUnconfirmed):
+            await put
+        await cloud._stop_remote()
+        now[0] = cloud.verify_at-.1
+        await cloud.step()
+        await asyncio.sleep(.07)
+        assert not retiring.done()
+        now[0] += .2
+        await cloud.step()
+        assert await asyncio.wait_for(retiring,1.)
+        assert sum(path=='/hsp/stop' for _,path,_ in remote.calls)==2
+
+    asyncio.run(run())

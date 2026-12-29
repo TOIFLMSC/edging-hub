@@ -90,15 +90,17 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice,lea
       do{
         if(!pending) {
           if(!chunks.length){
+            // A snapshot from a prior pause cannot attest to a later stop.
+            const interrupted=abandon;
             const {rows,events,...snapshot}=await request('snapshot');
             if(retiring || !scope)return;
             // Large BLE backlogs must fit through the reverse proxy, including after a lost ACK.
             do{
               const batch={...snapshot,rows:rows.splice(0,100),events:events.splice(0,100)};
-              chunks.push({...batch,more:Boolean(rows.length || events.length)});
+              chunks.push({...batch,abandon:interrupted,more:Boolean(rows.length || events.length)});
             }while(rows.length || events.length);
           }
-          pending={...chunks.shift(),...scope,seq:++sequence,ticket:ticket(),abandon};
+          pending={...chunks.shift(),...scope,seq:++sequence,ticket:ticket()};
         }
         const at=now(), wall=Date.now();
         const ack=await remote('browser/sync','POST',pending,undefined,AbortSignal.timeout(10000));
@@ -174,7 +176,7 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice,lea
     }
   }
   async function api(path,method='GET',data,...args){
-    if(retiring)throw Error(problem);
+    if(retiring || disposed)throw Error(problem || 'Игра закрыта');
     if(!active){
       const result=await remote(path,method,data,...args);
       if(path==='handy' && method==='GET') handy=result;
@@ -203,6 +205,7 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice,lea
     return remote(path,method,data,...args);
   }
   return {get active(){return active;},api,warm,start,pulse,
+    revoked(){return retire('Доступ к аккаунту отозван. Последние данные могли не сохраниться.');},
     finish(){
       closing=true;
       void flush();
@@ -211,6 +214,7 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice,lea
     hide(){post({type:'halt'});},
     dispose(){
       disposed=true;
+      if(retiring)return;
       if(!scope) terminate();
       else {
         pulse();

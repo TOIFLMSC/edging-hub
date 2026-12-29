@@ -1,7 +1,7 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 
-async function fixture(t,status) {
+async function fixture(t,status,options={}) {
   const {browserSession}=await import('../edging_hub/web/browser-session.js');
   const sent=[],notices=[];
   let ended=false, attempts=0, rejectStart=false, reset=false;
@@ -10,7 +10,7 @@ async function fixture(t,status) {
     postMessage({id,type}){
       sent.push(type);
       if(!id)return;
-      const value=type==='snapshot'?{events:[],rows:[]}:true;
+      const value=type==='snapshot'?options.snapshot?.()??{events:[],rows:[]}:true;
       const error=type==='prepare' && rejectStart?'unavailable':null;
       queueMicrotask(()=>this.onmessage({data:{id,value,error}}));
     }
@@ -20,6 +20,7 @@ async function fixture(t,status) {
   async function remote(path,method,body){
     if(path==='browser/start')return {game:'id',lease:120,sensor:'device',token_seconds:300};
     attempts++;
+    if(options.sync)return options.sync(body);
     if(status!==null)throw Object.assign(Error('unavailable'),{status});
     return {closed:true,seq:body.seq};
   }
@@ -35,6 +36,17 @@ test('lost reservation stops ownership and unblocks the result screen',async t=>
   assert.ok(run.ended() && run.sent.includes('retire'));
   assert.equal(run.attempts(),1);
   assert.match(run.notices[0],/могли не сохраниться/);
+});
+
+test('explicit access revocation does not wait for journal transport',async t=>{
+  const run=await fixture(t,null,{sync:()=>new Promise(()=>{})});
+  await run.local.start({});
+  const result=run.local.finish();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(run.attempts(),1);
+  await run.local.revoked();
+  assert.equal(await result,false);
+  assert.ok(run.ended() && run.sent.includes('retire'));
 });
 
 test('profile teardown destroys the worker even with a cancelled transport',async t=>{
@@ -53,4 +65,23 @@ test('a failed device preparation releases the Civet handover and reservation',a
   await new Promise(resolve=>setImmediate(resolve));
   assert.ok(run.reset() && run.ended());
   assert.equal(run.local.active,false);
+});
+
+test('exit during replay cannot turn stale quiet chunks into an acknowledgement of Stop',async t=>{
+  const received=[];
+  let paused=true;
+  const run=await fixture(t,null,{
+    snapshot:()=>({events:[],rows:paused?Array(105).fill({}):[],quiet:paused}),
+    sync:body=>{
+      received.push(body);
+      if(body.seq===1){
+        paused=false;
+        run.local.dispose();
+      }
+      return {seq:body.seq,closed:body.abandon,lease:120};
+    }
+  });
+  await run.local.start({});
+  await run.local.finish();
+  assert.deepEqual(received.map(p=>[p.quiet,p.abandon]),[[true,false],[true,false],[false,true]]);
 });
