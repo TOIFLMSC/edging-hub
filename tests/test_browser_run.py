@@ -1,0 +1,118 @@
+import json
+from contextlib import closing
+from random import Random
+
+import pytest
+
+from fastapi.testclient import TestClient
+
+from edging_hub import browser_run
+from edging_hub.browser_engine import Engine
+from edging_hub.browser_run import Update, restore, synchronize
+from edging_hub.handy_cloud import CloudAPI, HandyCloudUnconfirmed
+from edging_hub.live import LiveGame
+from edging_hub.session import Session
+from edging_hub.store import Store
+from tests.worker_fixture import build
+
+
+def start(client, live, ticket):
+    return client.post('/api/browser/start', json={
+        'ticket':ticket, 'action':'play', 'preset':live.store.list()[0]['id'],
+        'command_id':'one', 'ui_protocol':5,
+    })
+
+
+def test_retries_ordering_exclusive_restart_and_journal(tmp_path):
+    app = build(tmp_path)
+    live = app.state.live
+    with TestClient(app,base_url='http://127.0.0.1',headers={'Origin':'http://127.0.0.1'}) as client, client.websocket_connect('ws://127.0.0.1/api/live/ws') as ws:
+        ticket = ws.receive_json()['ticket']
+        spec = start(client, live, ticket).json()
+        assert not spec['device']
+        assert start(client, live, live.connect()).status_code == 409
+        assert client.post('/api/live', json={'ticket':ticket,'game':spec['game'],
+                           'action':'claim','command_id':'next','ui_protocol':5}).status_code == 409
+        engine = Engine(spec)
+        state = engine.command(dict(action='play', command_id='one', preset=live.preset, ui_protocol=5))
+        assert live.state == state
+        data = dict(access=spec['access'],game=spec['game'],seq=1,**engine.drain())
+        sync = '/api/browser/sync'
+        assert client.post(sync,json=data | dict(access='wrong')).status_code == 403
+        assert client.post(sync,json=data | dict(seq=2)).status_code == 409
+        assert client.post(sync,json=data).is_success
+        assert client.post(sync,json=data).is_success
+        restarted = LiveGame(live.store)
+        restore(restarted)
+        assert restarted.active() and restarted.browser_run.game == spec['game']
+        assert restarted.view(restarted.connect())['browser_busy']
+        engine.command(dict(action='stop_session',command_id='two',ui_protocol=5))
+        update = Update(access=spec['access'],game=spec['game'],seq=2,**engine.drain())
+        assert synchronize(restarted,None,update)['closed']
+        assert synchronize(restarted,None,update)['closed']
+        assert not restarted.active()
+        events = live.store.result(spec['game'])['journal']
+        assert sum(e['kind']=='finished' for e in events)==1
+        assert sum(e['kind']=='started' for e in events)==1
+
+
+def test_expired_reservation_cannot_be_reclaimed_by_old_tab(tmp_path, monkeypatch):
+    app = build(tmp_path)
+    live = app.state.live
+    with TestClient(app,base_url='http://127.0.0.1',headers={'Origin':'http://127.0.0.1'}) as client:
+        spec = start(client,live,live.connect()).json()
+        now = live.browser_run.until + 1
+        monkeypatch.setattr(browser_run,'time',type('Clock',(),dict(time=lambda:now)))
+        live.tick()
+        assert not live.active()
+        assert live.store.result(spec['game'])['reason']=='interrupted'
+        assert client.post('/api/browser/sync',json=dict(access=spec['access'],game=spec['game'],
+                           seq=1,rows=[],events=[])).status_code==409
+
+
+def test_cloud_grant_not_in_db_and_requires_quiet_end(tmp_path,monkeypatch):
+    app = build(tmp_path)
+    live = app.state.live
+    monkeypatch.setattr(browser_run,'client_token',lambda *_:'fixture-client-only')
+    with TestClient(app,base_url='http://127.0.0.1',headers={'Origin':'http://127.0.0.1'}) as client:
+        ticket = live.connect()
+        info = client.get('/api/handy').json()
+        result=client.post('/api/browser/start',headers={'Origin':'http://127.0.0.1'},json=dict(
+            ticket=ticket,action='play',preset=live.store.list()[0]['id'],command_id='p',ui_protocol=5,
+            handy=True,handy_stroke=info['stroke'],handy_connection=info['connection_id']))
+        assert result.is_success, result.status_code
+        spec = result.json()
+        assert spec['device']['token']=='fixture-client-only'
+        assert 'fixture-application' not in result.text
+        assert client.post('/api/handy/cloud/reconnect',json={}).status_code==409
+        with closing(live.store.connect()) as db:
+            dump=''.join(db.iterdump())
+            assert not any(v in dump for v in [spec['access'],'fixture-client-only','fixture-device'])
+        body = dict(access=spec['access'],game=spec['game'],abandon=True,seq=1,rows=[],events=[])
+        assert not client.post('/api/browser/sync',json=body).json()['closed']
+        assert live.active()
+        assert client.post('/api/browser/sync',json=body | dict(seq=2,quiet=True)).json()['closed']
+        assert not live.active()
+
+
+def test_engine_parity_over_first_99_seconds(tmp_path):
+    app = build(tmp_path)
+    live = app.state.live
+    with TestClient(app,base_url='http://127.0.0.1',headers={'Origin':'http://127.0.0.1'}) as client:
+        spec = start(client,live,live.connect()).json()
+        engine = Engine(spec)
+        engine.command(dict(action='play',command_id='one',preset=live.preset,ui_protocol=5))
+        preset,rev,cap = live.store.play_config(live.preset)
+        other = Session.start(preset,Random(spec['seed']),store=Store(tmp_path/'reference.sqlite3'),
+                              game_id=spec['game'],max_bpm=cap,
+                              revision=rev,preset_id=live.preset)
+        for i in range(1,100):
+            a = engine.live.game.advance(i)
+            b = other.advance(i)
+            assert a == b
+        assert json.dumps(engine.drain(),allow_nan=False)
+
+
+def test_timeout_decode_in_shared_transport():
+    with pytest.raises(HandyCloudUnconfirmed):
+        CloudAPI.decode('/hsp/add',{'error':{'code':1002}},1.,1.5)

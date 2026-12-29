@@ -7,7 +7,11 @@ from hashlib import sha256
 from secrets import token_urlsafe
 from struct import Struct
 
-from fastapi import WebSocket, WebSocketDisconnect
+import sys
+if sys.platform != 'emscripten':
+    from fastapi import WebSocket, WebSocketDisconnect
+else:
+    WebSocket, WebSocketDisconnect = object, ConnectionError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .transport import Device

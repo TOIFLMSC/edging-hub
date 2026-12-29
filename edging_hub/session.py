@@ -93,9 +93,9 @@ class Session:
 
     @classmethod
     def start(cls, preset: Preset, rng: Random | None = None, *, store: Store, max_bpm=160,
-              preset_id=None, revision=None, full_bpm=None, civet_mode="battle"):
+              preset_id=None, revision=None, full_bpm=None, civet_mode="battle", game_id=None):
         return cls(preset, rng or Random(), store, max_bpm, preset_id, revision,
-                   full_bpm=full_bpm, civet_mode=civet_mode)
+                   full_bpm=full_bpm, civet_mode=civet_mode, game_id=game_id)
 
     @classmethod
     def duration_sample(cls, preset, rng, max_bpm):
@@ -124,8 +124,8 @@ class Session:
                 run._advance_to(max(run._s.time, due))
         return None
 
-    def __init__(self, preset, rng, store, max_bpm, preset_id, revision, *, full_bpm=None, civet_mode="battle"):
-        self.id = str(uuid4())
+    def __init__(self, preset, rng, store, max_bpm, preset_id, revision, *, full_bpm=None, civet_mode="battle", game_id=None):
+        self.id = game_id or str(uuid4())
         self._preset = Preset.model_validate(preset.model_dump())
         self._rng, self._store = rng, store
         self._final, self._targets, self._nominal = draw_plan(self._preset, rng)

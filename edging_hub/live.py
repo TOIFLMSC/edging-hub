@@ -9,7 +9,13 @@ from time import perf_counter, perf_counter_ns
 from typing import Literal
 from uuid import uuid4
 
-from fastapi import HTTPException
+import sys
+if sys.platform == "emscripten":
+    class HTTPException(Exception):
+        def __init__(self, status, detail):
+            super().__init__(detail)
+else:
+    from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
 from .audio import GAME_PREVIEW_LEAD, Metronome
@@ -64,6 +70,8 @@ class LiveGame:
     # Called only on the ASGI event loop. No await between authorization and mutation.
     def __init__(self, store, *, handy_output=None, handy_cloud=None, civet=None):
         self.store = store
+        self.browser_run = None
+        self.browser_available = False
         self.civet = civet
         self.civet_hint = None
         self.civet_wait_since = None
@@ -117,15 +125,20 @@ class LiveGame:
         return ticket
 
     def active(self):
-        return self.state is not None and self.state["phase"] != "finished"
+        return self.browser_run is not None or self.state is not None and self.state["phase"] != "finished"
 
     def repost_locked(self):
+        if self.browser_run:
+            return True if not self.owner else self.browser_run.locked
         return not self.active() or not self.state["actions"] or self.game.in_finale()
 
     def disconnect(self, ticket):
         self.tickets.discard(ticket)
         self.owner_checks.pop(ticket, None)
         if self.owner == ticket:
+            if self.browser_run:
+                self.owner = None
+                return
             if self.civet is not None and self.civet.refill.state is not None:
                 self.civet.refill.discontinuity()
                 self.civet.refill.pause_owner = None
@@ -148,6 +161,9 @@ class LiveGame:
         self.owner = None
         self.handy_reconnect = None
         self.handy.arm(False)
+        if self.browser_run:
+            self.access_revoked = True
+            return
         if self.active():
             self.access_revoked = True
             self.tick()
@@ -447,6 +463,9 @@ class LiveGame:
                 self.civet.sync(dict(self.state, phase="paused", bpm=0), handy=self.handy_selected)
 
     def tick(self):
+        if self.browser_run:
+            self.browser_run.expire()
+            return
         if not self.active():
             self.access_revoked = False
             return
@@ -597,6 +616,8 @@ class LiveGame:
         return self.sync(state,now)
 
     def finish(self, game):
+        if self.browser_run:
+            raise HTTPException(409, "Завершите игру в управляющей вкладке или дождитесь истечения её доступа")
         if not self.active() or self.game.id != game:
             raise HTTPException(409, "Сессия уже завершилась или сменилась")
         if self.retry_at is not None:
@@ -614,7 +635,9 @@ class LiveGame:
         except HandyCloudError as exc:
             raise HTTPException(422, str(exc)) from None
 
-    def command(self, cmd):
+    def command(self, cmd, *, rng=None, game_id=None):
+        if self.browser_run:
+            raise HTTPException(409, "Игра уже запущена в браузере")
         if cmd.ticket not in self.tickets:
             raise HTTPException(403,"Соединение устарело")
         if self.access_revoked:
@@ -650,7 +673,7 @@ class LiveGame:
             if cmd.civet_mode == "service" and (not recording or self.civet.stream.state not in CONNECTED):
                 raise HTTPException(409, "Для сервисной сессии подключите Civet и включите запись")
             self.meter.reset()
-            self.game = Session.start(preset,store=self.store,max_bpm=cap,preset_id=cmd.preset,revision=revision,
+            self.game = Session.start(preset,rng=rng,game_id=game_id,store=self.store,max_bpm=cap,preset_id=cmd.preset,revision=revision,
                                       civet_mode=cmd.civet_mode,
                                       full_bpm=self.full_bpm if cmd.handy and self.handy_cloud else None)
             self.started = perf_counter()
@@ -772,6 +795,8 @@ class LiveGame:
         return result
 
     def view(self,ticket):
+        if self.browser_run:
+            return self.browser_run.view()
         state = self.state
         now = perf_counter()
         handy_waiting = self.handy_wait_from is not None
@@ -815,6 +840,7 @@ class LiveGame:
             end = bisect_right(slots, now + HORIZON, key=lambda tick: tick[1]) + 1
             manual_motion = slots[start:end]
         return dict(state=state, beat=beat, preset=self.preset, media_settings=settings,
+                    browser_available=self.browser_available,
                     name=self.name, control=self.owner == ticket, available=self.owner is None,
                     civet_available=self.civet is not None,
                     civet_browser=self.civet_browser,

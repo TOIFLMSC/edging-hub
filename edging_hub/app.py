@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.routing import Route
 
 from .account_handy import ConnectionKey, DeviceEdit
+from .browser_run import browser_router
 from .cache import MIB, MediaCache
 from .civet.browser import BrowserTransport
 from .civet.capture import CivetCapture
@@ -134,6 +135,8 @@ def create_app(path: Path, *, telegram=None, handy_output=None, handy_cloud=None
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.live = live
+    app.include_router(browser_router(live,handy_keys,connecting_handy,deployment_root or path.parent,
+                                      revision is not None,public_origin))
     app.add_middleware(WebOrigin, public_origin=public_origin)
     app.include_router(telegram_router(telegram))
     app.include_router(player_media_router(live, telegram, delivery, buffer))
@@ -151,6 +154,9 @@ def create_app(path: Path, *, telegram=None, handy_output=None, handy_cloud=None
 
     @app.middleware("http")
     async def local_commands(request: Request, call_next):
+        if live.browser_run and request.method not in {"GET", "HEAD"} and (
+                request.url.path.startswith(("/api/handy", "/api/devices", "/api/civet/"))):
+            return JSONResponse({"detail":"Управление доступно в локальной игре"}, status_code=409)
         if request.method not in {"GET", "HEAD"}:
             origin = request.headers.get("origin")
             if origin and origin != WebOrigin.origin(request.scope, public_origin):
@@ -177,6 +183,8 @@ def create_app(path: Path, *, telegram=None, handy_output=None, handy_cloud=None
 
     @app.post("/api/live")
     async def game_command(cmd: Command, request: Request):
+        if live.browser_available and cmd.action == 'play':
+            raise HTTPException(409, 'Обновите вкладку для локальной игры')
         if (cmd.action in {"play", "claim"} and request.headers.get("origin")
                 and cmd.ui_protocol != GAME_UI_PROTOCOL):
             raise HTTPException(409, "Интерфейс игры устарел. Обновите вкладку (Ctrl+Shift+R) и попробуйте снова.")

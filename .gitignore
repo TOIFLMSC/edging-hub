@@ -1,4 +1,6 @@
 .tools/
+edging_hub/web/engine/
+browser-cloud.json
 .codegraph/
 .serena/
 .venv/

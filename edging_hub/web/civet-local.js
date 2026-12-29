@@ -22,7 +22,13 @@ export function civetLocal(ws,changed){
     for(let batch=0;queue.length && ws.bufferedAmount<2048 && batch<8;batch++) ws.send(queue.shift());
     if (queue.length) flushTimer=setTimeout(flush,25);
   }
+  let sink=null;
   return {
+    setSink(callback){
+      sink=callback;
+      clearTimeout(flushTimer);
+      queue.length=0;
+    },
     samples,
     get sample(){return last;},
     get scale(){return scale;},
@@ -98,6 +104,11 @@ export function civetLocal(ws,changed){
       header.setUint8(28,(trace?.v2?1:0)|(trace?.v21?2:0));
       header.setUint16(29,Math.min(65535,Math.round(trace?.held??0)));
       bytes.set(new Uint8Array(value.buffer,value.byteOffset,value.byteLength),31);
+      if (sink) {
+        sink(bytes);
+        changed();
+        return;
+      }
       if (queue.length>=300) queue.shift();
       queue.push(bytes);
       sent.set(sequence,now);

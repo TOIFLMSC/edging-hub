@@ -18,10 +18,12 @@ async function readBattery(gatt) {
 
 export function civetBluetooth(account,getTicket,changed) {
   let selected=null, link=null, expectedLink=null, generation=0;
+  let handover=null;
 
   function disconnect(current,message) {
     if (!current || link!==current) return;
     link=null;
+    current.lost?.();
     current.local.close();
     changed();
     clearTimeout(current.timeout);
@@ -34,6 +36,14 @@ export function civetBluetooth(account,getTicket,changed) {
   }
 
   return {
+    handoff(sink,lost,attach) {
+      if (!link || !link.local.active || link.local.status!=='streaming') throw Error('Дождитесь свежих данных Civet');
+      handover={sink,lost,attach};
+      link.lost=lost;
+      link.local.setSink(sink);
+      link.socket.onclose=link.socket.onerror=link.socket.onmessage=null;
+      link.socket.close();
+    },
     get local(){return link?.local;},
     get expectedLink() {return expectedLink;},
     updateBinding(value) {
@@ -49,7 +59,7 @@ export function civetBluetooth(account,getTicket,changed) {
       const ticket=getTicket(), attempt=++generation;
       if (!ticket) throw Error('Подождите, пока игра восстановит соединение');
       disconnect(link);
-      const device=reuse && selected ? selected : await navigator.bluetooth.requestDevice({
+      const device=(reuse || handover) && selected ? selected : await navigator.bluetooth.requestDevice({
         filters:[{services:[service]},{name:'47L124000'}],
         optionalServices:[service,batteryService],
       });
@@ -57,12 +67,13 @@ export function civetBluetooth(account,getTicket,changed) {
       selected=device;
       const scheme=location.protocol==='https:'?'wss:':'ws:';
       const url=scheme+'//'+location.host+'/api/civet/ws';
-      const ws=account ? new WebSocket(url,'edging-hub.'+account.username) : new WebSocket(url);
+      const ws=handover?{bufferedAmount:0,close(){}}:
+        account ? new WebSocket(url,'edging-hub.'+account.username) : new WebSocket(url);
       await new Promise((resolve,reject)=>{
         const current={socket:ws,device,reject,local:civetLocal(ws,changed)};
         link=current;
         current.timeout=setTimeout(()=>disconnect(current,'Civet не подтвердил подключение'),18000);
-        const live=()=>link===current && ws.readyState===WebSocket.OPEN;
+        const live=()=>link===current && (current.lost || ws.readyState===WebSocket.OPEN);
         const dropped=()=>disconnect(current);
         current.onDrop=dropped;
         device.addEventListener('gattserverdisconnected',dropped);
@@ -83,7 +94,7 @@ export function civetBluetooth(account,getTicket,changed) {
           const notifications=await civet.getCharacteristic(pressure);
           if (!live()) return null;
           current.pressure=notifications;
-          // BLE callback timing drives the local display and observation only.
+          // During a local game notifications go straight to the worker.
           const indicator=document.querySelector('[data-civet-motion]');
           let tick=performance.now(), lag=0;
           current.heartbeat=setInterval(()=>{
@@ -103,6 +114,23 @@ export function civetBluetooth(account,getTicket,changed) {
           notifications.addEventListener('characteristicvaluechanged',current.onPressure);
           await notifications.startNotifications();
           return readBattery(gatt);
+        }
+        if(handover){
+          current.lost=handover.lost;
+          current.local.setSink(handover.sink);
+          openGatt().then(async()=>{
+            if(!live())return;
+            const value=new Uint8Array(17);
+            value.set([0x50,1,0xd0]);
+            if(current.writer.properties.writeWithoutResponse)await current.writer.writeValueWithoutResponse(value);
+            else await current.writer.writeValueWithResponse(value);
+            if(!live())return;
+            handover.attach();
+            expectedLink='local:0';
+            clearTimeout(current.timeout);
+            resolve();
+          }).catch(()=>disconnect(current,'Не удалось восстановить поток Civet'));
+          return;
         }
         ws.onmessage=async event=>{
           if (!live()) return;

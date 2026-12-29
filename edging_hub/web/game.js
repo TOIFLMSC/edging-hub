@@ -6,6 +6,7 @@ import {handyPanel} from './handy.js';
 import {civetMotion,civetPanel} from './civet.js';
 import {civetMarkers} from './civet-calibration.js';
 import {gameMotion} from './game-motion.js';
+import {browserSession} from './browser-session.js';
 
 const phases = {warmup:'Вступление',play:'Игра', countdown:'Подготовка', edge_ready:'Ожидание подтверждения',
   edge_hold:'Edge', rest:'Отдых',
@@ -102,7 +103,15 @@ const glyphs={back:'M11 5 4 12l7 7M4 12h16',previous:'m15.5 5-7 7 7 7',next:'m8.
 const icon=name=>`<svg class="game-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="${glyphs[name]}"/></svg>`;
 const firstMediaWait=3200;
 
-export function openGame(main, preset, api, back, showResult, notifyRepost, getForecast, account) {
+export function openGame(main, preset, remote, back, showResult, notifyRepost, getForecast, account) {
+  const local=browserSession(remote,account,()=>ticket,()=>sound.ready,{
+    handoff:(...args)=>civet.handoff(...args),close:()=>civet.close()
+  },(data,at)=>{
+    serverClock.observe(at,data.visual_clock,at);
+    render(data);
+    if(document.hidden)syncSound(performance.now(),soundFrameLifetime);
+  },message=>{error.textContent=message;});
+  const api=local.api;
   const stage = el('section',undefined,'game-stage');
   stage.innerHTML = `
     <video class="game-media" playsinline loop hidden></video><img class="game-media" alt="" hidden>
@@ -404,15 +413,21 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
 
   async function send(action, fields={}) {
     if (!ticket) throw Error('Соединение восстанавливается');
-    return api('live','POST',{ticket,game:gameId,command_id:crypto.randomUUID(),action,
-      ui_protocol:GAME_UI_PROTOCOL,...fields});
+    const body={ticket,game:gameId,command_id:crypto.randomUUID(),action,
+      ui_protocol:GAME_UI_PROTOCOL,...fields};
+    if(action==='play' && frame?.browser_available){
+      serverClock=new ServerClock();
+      return local.start(body);
+    }
+    return api('live','POST',body);
   }
   async function requireHandyAudio(started) {
     if (!sound.ready) {
       await Promise.race([started, new Promise(resolve=>setTimeout(resolve,600))]);
     }
     if (!sound.ready) throw Error('Включите звук метронома перед запуском Handy');
-    if (serverClock.lastProbe && serverClock.noticeDelay(performance.now())===null) throw Error(handyClockError);
+    if (!local.active && !frame?.browser_available && serverClock.lastProbe &&
+        serverClock.noticeDelay(performance.now())===null) throw Error(handyClockError);
     if (document.visibilityState!=='visible') throw Error('Вернитесь во вкладку игры, чтобы запустить Handy');
   }
   async function command(action, startingAudio, inputAt=null, civetOptions=null) {
@@ -664,7 +679,19 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
   }
   function render(data) {
     if (disposed || ending) return;
+    if(data.browser_busy){
+      primary.disabled=true;
+      error.textContent='Игра уже открыта в другой вкладке. Дождитесь завершения сессии.';
+      return;
+    }
+    if(data.browser_available && !frame?.browser_available && !data.state) local.warm().catch(()=>{});
     frame=data;
+    if(data.browser_local){
+      q('[data-exit]').setAttribute('aria-label','Завершить игру');
+      q('[data-exit]').title='Завершить игру';
+      q('[data-exit] span').textContent='Выйти';
+      q('#game-exit-help').textContent='Потребуется подтверждение завершения';
+    }
     const incoming=data.state;
     state=incoming && (incoming.phase!=='finished' || incoming.id===gameId) ? incoming : null;
     if (state) gameId=state.id;
@@ -825,6 +852,10 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
   async function finishView() {
     ending=true;
     try {
+      if(local.active){
+        q('[data-storage]').textContent='Сохраняем результат…';
+        await local.finish();
+      }
       await showResult(gameId);
     } catch(err) {ending=false;error.textContent=err.message;}
   }
@@ -899,8 +930,13 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
     showBackdrop();
     if (!mediaHidden && pendingLocalFrame) requestAnimationFrame(()=>requestAnimationFrame(()=>pendingLocalFrame?.()));
   };
-  q('[data-exit]').onclick=()=>back();
+  q('[data-exit]').onclick=()=>{
+    if(local.active){
+      if(state && window.confirm('Завершить локальную сессию и перейти к результатам?')) command('stop_session');
+    }else back();
+  };
   function visibilityChanged() {
+    if(local.active){local.pulse();return;}
     if (document.visibilityState!=='visible' && frame?.handy_clock_challenge && socket?.readyState===WebSocket.OPEN) {
       socket.send('handy_not_visible:'+frame.handy_clock_challenge);
     }
@@ -908,6 +944,7 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
     syncMedia();
   }
   function dispose() {
+    local.dispose();
     disposed=true;
     civet.close();
     updateCivetMotion(null);
@@ -920,6 +957,7 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
     window.removeEventListener('pagehide',sleep); window.removeEventListener('pageshow',wake);
   }
   function sleep() {
+    if(local.active) local.hide();
     civet.close();
     updateCivetMotion(null);
     serviceMarks.hidden=true;
@@ -933,7 +971,7 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
     const address=(location.protocol==='https:'?'wss://':'ws://')+location.host+'/api/live/ws';
     const connection=account ? new WebSocket(address,'edging-hub.'+account.username) : new WebSocket(address);
     socket=connection;
-    serverClock=new ServerClock();
+    if(!local.active)serverClock=new ServerClock();
     let lastHeartbeat=-Infinity, lastProbe=-Infinity;
     function probeClock() {
       lastProbe=Math.floor(performance.now());
@@ -961,6 +999,10 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
     connection.onmessage=e=>{
       if (socket!==connection || disposed || sleeping) return;
       const data=JSON.parse(e.data);
+      if(local.active){
+        if(data.ticket)ticket=data.ticket;
+        return;
+      }
       const now=performance.now();
       if (data.clock_sync) {
         serverClock.observe(data.clock_sync.sent,data.clock_sync.server,now);
@@ -980,6 +1022,10 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
     };
     connection.onclose=event=>{
       if (socket!==connection || disposed) return;
+      if(local.active){
+        if(!sleeping)retry=setTimeout(connect,1200);
+        return;
+      }
       if (!sleeping && event.code!==1000) account?.check();
       if (beat?.ticks) {
         const {active,clock}=beatMoment((performance.now()-received)/1000);

@@ -4,7 +4,11 @@ import asyncio
 from bisect import bisect_left, bisect_right
 from contextlib import suppress
 from dataclasses import dataclass, field
-from http.client import HTTPException, HTTPSConnection
+import sys
+if sys.platform != 'emscripten':
+    from http.client import HTTPException, HTTPSConnection
+else:
+    HTTPException, HTTPSConnection = OSError, None
 import json
 import logging
 from math import floor, isfinite
@@ -195,13 +199,16 @@ class CloudAPI:
         finally:
             if not reusable:
                 conn.close()
+        return self.decode(path, payload, sent, received)
+
+    @staticmethod
+    def decode(path, payload, sent, received):
         if not isinstance(payload, dict):
             raise HandyCloudError('Устройство не подтвердило запрос Handy Cloud')
         error = payload.get('error')
         code = state_number(error, 'code') if isinstance(error, dict) else None
         if code == 1002:
-            log.warning('Handy Cloud %s %s: device timeout elapsed_ms=%.0f request_bytes=%d',
-                        method, path, 1000 * (received - started), len(request_body or ''))
+            log.warning('Handy Cloud %s: device timeout elapsed_ms=%.0f', path, 1000 * (received - sent))
             raise HandyCloudUnconfirmed('Устройство не подтвердило запрос Handy Cloud')
         if code == 1001 or payload.get('connected') is False and path != '/connected':
             raise HandyCloudUnavailable('Handy сейчас не подключён к облаку')

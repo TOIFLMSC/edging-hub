@@ -113,7 +113,8 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account,u
       scan.setAttribute('aria-label','Переподключить Civet');
     }
     text(status,states[local.status]);
-    text(network,'Сервер · '+local.network);
+    const saved=frame?.browser_network<4000?'на связи':'задержка';
+    text(network,'Сервер · '+(frame?.browser_local?saved:local.network));
     text(pressure,sample?sample.pressure_kpa.toLocaleString('ru',{minimumFractionDigits:2,maximumFractionDigits:2})
       +' кПа · '+Math.floor(age)+' мс назад':'');
     graph.classList.toggle('stale',!fresh);
@@ -148,6 +149,7 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account,u
     }
     text(q('[data-civet-recording-status]'),data.recording_error ?? (data.recording?'Идёт запись':''));
     recording.checked=data.recording_enabled;
+    recording.disabled=Boolean(frame?.browser_local && activeGame);
     service.disabled=activeGame || !connected || !recording.checked;
     if (!connected || !recording.checked) service.checked=false;
     q('[data-civet-recording-label]').hidden=!connected && !activeGame;
@@ -249,6 +251,7 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account,u
   return {
     panel,
     get localActive(){return Boolean(bluetooth.local?.active);},
+    handoff:(...args)=>bluetooth.handoff(...args),
     show,
     startOptions:()=>({civet_mode:available && service.checked ? 'service' : 'battle',
       civet_blind:blind.checked,civet_use:available && !service.checked?use.value:'record',
