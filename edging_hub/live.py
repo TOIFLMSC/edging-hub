@@ -22,6 +22,7 @@ from .session import Session
 
 
 GAME_UI_PROTOCOL = 5  # The controller no longer pauses when the tab is hidden.
+CIVET_HANDY_WAIT_S = 500  # Wall time per Edge, including pauses and reconnects.
 log = logging.getLogger('uvicorn.error')
 
 
@@ -47,7 +48,6 @@ class Command(BaseModel):
     handy_connection: str | None = Field(default=None, max_length=64)
     civet_mode: Literal["battle", "service"] = "battle"
     civet_blind: bool = False
-    civet_handy_wait_s: int = Field(default=10, strict=True, ge=10, le=180)
     civet_use: Literal["record","prompt","auto"] = "record"
     civet_candidate: str | None = Field(default=None, max_length=64)
     civet_browser_link: str | None = Field(default=None, min_length=1, max_length=64)
@@ -67,7 +67,6 @@ class LiveGame:
         self.civet = civet
         self.civet_hint = None
         self.civet_wait_since = None
-        self.civet_handy_wait_s = 10
         self.civet_stop_reason = None
         self.civet_refill_commands = set()
         self.civet_browser = civet is not None and isinstance(civet.stream.transport, BrowserTransport)
@@ -286,7 +285,7 @@ class LiveGame:
 
     def handy_cutoff(self, state, cutoff):
         if self.civet_wait_since is not None and state["phase"] == "edge_ready" and state.get("civet_wait"):
-            deadline = self.civet_wait_since + self.civet_handy_wait_s
+            deadline = self.civet_wait_since + CIVET_HANDY_WAIT_S
             return deadline if cutoff is None else min(cutoff, deadline)
         return cutoff
 
@@ -372,6 +371,23 @@ class LiveGame:
                     stream_active=cloud.playing if cloud else self.handy.position is not None,
                     stopped=cloud.stop_confirmed if cloud else self.handy.position is None)
 
+    def enforce_civet_wait(self, state, now, *, rearming=False):
+        if (self.civet_wait_since is None or state["phase"] != "edge_ready" or not state.get("civet_wait")
+                or not (self.handy_selected or rearming)):
+            return state
+        self.civet.stream.poll()
+        lost = self.civet.stream.state != "streaming"
+        if state.get("civet_fallback") or lost or now >= self.civet_wait_since + CIVET_HANDY_WAIT_S:
+            self.stop_handy(now)
+            if not state.get("civet_fallback"):
+                self.civet_stop_reason = "signal" if lost else "wait_limit"
+                return self.game.civet_fallback(at=self.game_time(now))
+        return state
+
+    def sync_civet(self, state):
+        self.civet.sync(state, handy=self.handy_selected, window=self.game.edge_window,
+                        edge_context=self.game.edge_context, handy_motion=self.service_motion(state))
+
     def sync(self, state, now):
         civet_lost = self.stop_after_civet_loss(now)
         failed = self.handy_cloud is not None and self.handy_selected and self.handy_cloud.faulted
@@ -393,12 +409,12 @@ class LiveGame:
         if state["phase"] == "edge_ready" and state.get("civet_wait"):
             if self.civet_wait_since is None:
                 self.civet_wait_since = now
+            state = self.enforce_civet_wait(state, now)
         elif state["phase"] != "paused":
             self.civet_wait_since = self.civet_stop_reason = None
         self.state = state
         if self.civet is not None:
-            self.civet.sync(state, handy=self.handy_selected, window=self.game.edge_window,
-                            edge_context=self.game.edge_context, handy_motion=self.service_motion(state))
+            self.sync_civet(state)
         if self.handy_cloud is not None and self.sync_handy_start(state, now):
             return state
         self.meter.sync_game(self.game, state, now)
@@ -459,6 +475,10 @@ class LiveGame:
                 self.sync(self.game.advance(self.game_time(now)),now)
                 if self.civet is not None:
                     self.apply_civet(now)
+            # A remote stop may be acknowledged after the game clock has frozen.
+            if (self.state["phase"] in {"paused", "question"} and self.civet and self.civet.run
+                    and self.civet.run.mode == "service" and self.civet.run.with_handy):
+                self.sync_civet(self.state)
         except sqlite3.OperationalError:
             self.storage_failure()
 
@@ -508,24 +528,12 @@ class LiveGame:
         # The driver already polls the transport every tick. Avoid a blocking
         # account lookup when there is no decision or fallback to authorize.
         if not capture.candidates and not waiting:
-            self.civet_wait_since = None
             return
         check = self.owner_checks.get(self.owner)
         if self.owner not in self.tickets or (check is not None and not check()):
             capture.candidates.clear()
             return
         status = capture.stream.status()
-        if waiting:
-            if self.civet_wait_since is None:
-                self.civet_wait_since = now
-            if (self.handy_selected and (status["state"] != "streaming" or
-                    now-self.civet_wait_since >= self.civet_handy_wait_s)
-                    and not self.state.get("civet_fallback")):
-                self.civet_stop_reason = "signal" if status["state"] != "streaming" else "wait_limit"
-                self.stop_handy(now)
-                self.sync(self.game.civet_fallback(at=self.game_time(now)),now)
-        else:
-            self.civet_wait_since = None
         while capture.candidates:
             candidate = capture.candidates.popleft()
             profile = capture.profiles.get(candidate["purpose"], {})
@@ -552,6 +560,10 @@ class LiveGame:
     def apply(self, key, action, *, input_clock=None, rearm_handy=False):
         now = perf_counter()
         received_ns = round(now * 1_000_000_000)
+        # A manual confirmation can arrive between the deadline and the next tick.
+        guarded = self.enforce_civet_wait(self.state, now)
+        if guarded is not self.state:
+            self.sync(guarded, now)
         refill_resume = (action == "resume" and self.civet is not None and self.civet.run is not None
                          and self.civet.refill.state is not None)
         state = self.game.handle(key,action,at=self.game_time(now),input_clock=input_clock,
@@ -572,7 +584,9 @@ class LiveGame:
                 self.civet_handy_link = link
                 self.civet_handy_device = link[0].device.fingerprint
                 self.civet_handy_lost = False
-        if rearm_handy and state['phase'] not in {'paused', 'finished'}:
+        if rearm_handy:
+            state = self.enforce_civet_wait(state, now, rearming=True)
+        if rearm_handy and state['phase'] not in {'paused', 'finished'} and not state.get("civet_fallback"):
             self.handy.arm(True, auto_reconnect=True)
             self.handy_selected = True
             self.handy_reconnect = None
@@ -643,11 +657,8 @@ class LiveGame:
                 use = cmd.civet_use
                 if use == "auto" and self.civet.stream.state not in CONNECTED:
                     use = "prompt"
-                self.civet_handy_wait_s = 10
                 if cmd.civet_mode == "service" and cmd.handy:
-                    if not cmd.civet_blind:
-                        self.civet_handy_wait_s = cmd.civet_handy_wait_s
-                    parameters["civet_handy_wait_s"] = self.civet_handy_wait_s
+                    parameters["civet_handy_wait_s"] = CIVET_HANDY_WAIT_S
                 self.civet.begin(self.game.id, cmd.civet_mode, perf_counter_ns(),
                                  parameters=parameters,
                                  enabled=recording, blind=cmd.civet_blind and cmd.civet_mode == "service",

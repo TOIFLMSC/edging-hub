@@ -157,15 +157,11 @@ def test_early_stop_requires_separate_clearance_and_does_not_rearm(tmp_path,monk
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize('invalid', [0, -1, 9, 181, 30.1, True, '180'])
-def test_invalid_service_wait_limit_rejected(invalid):
-    with pytest.raises(ValueError, match='civet_handy_wait_s'):
-        Command(action='play', ticket='owner', command_id='start', civet_handy_wait_s=invalid)
-
-
-@pytest.mark.parametrize('blind,limit,expected', [(True,10,10), (True,180,10), (False,10,10), (False,180,180)])
-@pytest.mark.parametrize('lose_signal',[False,True])
-def test_blind_handy_control_still_has_manual_wait_safety_deadline(tmp_path,monkeypatch,lose_signal,blind,limit,expected):
+@pytest.mark.parametrize('blind,outcome', [
+    (True,'signal'), (False,'signal'), (True,'limit'), (False,'limit'),
+    (False,'confirm_edge'), (False,'E'), (False,'fault'), (False,'pause'),
+])
+def test_handy_wait_safety_deadline(tmp_path,monkeypatch,blind,outcome):
     monkeypatch.setattr("edging_hub.session.Random", lambda: Random(4))
 
     async def scenario():
@@ -183,7 +179,7 @@ def test_blind_handy_control_still_has_manual_wait_safety_deadline(tmp_path,monk
         live = LiveGame(store,civet=capture,handy_output=output)
         owner = live.connect()
         live.command(Command(ticket=owner,command_id='play',action='play',preset=key,
-                             civet_mode='service',civet_blind=blind,handy=True,civet_handy_wait_s=limit))
+                             civet_mode='service',civet_blind=blind,handy=True))
         clock[0] += 80.5
         packet = bytes.fromhex('d001000000000000e80300000000000000')
         for _ in range(6):
@@ -194,26 +190,49 @@ def test_blind_handy_control_still_has_manual_wait_safety_deadline(tmp_path,monk
         if blind:
             assert live.view(owner)['civet_motion'] is None
         assert capture.run.use == 'record'
-        deadline = live.civet_wait_since + expected
-        if expected > 10:
-            for _ in range(150):
-                clock[0] += .101
-                transport.connection.notify(packet)
-                live.tick()
-            assert live.handy.armed and not live.state.get('civet_fallback')
-        if lose_signal:
+        deadline = live.civet_wait_since + 500
+        for _ in range(150):
+            clock[0] += .101
+            transport.connection.notify(packet)
+            live.tick()
+        assert live.handy.armed and not live.state.get('civet_fallback')
+        if outcome == 'signal':
             transport.connection.drop()
             live.tick()
         else:
-            while clock[0] < deadline:
+            if outcome == 'fault':
+                cloud = CloudHandy(clock=lambda:clock[0])
+                live.handy = live.handy_cloud = cloud
+                cloud.fault_reason = 'lost'
+                live.tick()
+                assert live.state['phase']=='paused' and live.civet_wait_since + 500 == deadline
+                cloud.fault_reason = None
+                def check_arm(enabled, **kwargs):
+                    assert not enabled
+                monkeypatch.setattr(cloud, 'arm', check_arm)
+            elif outcome == 'pause':
+                live.apply('pause','pause')
+            clock[0] = deadline - .7
+            for _ in range(6):
                 clock[0] += .101
                 transport.connection.notify(packet)
+            if outcome not in {'fault','pause'}:
                 live.tick()
-                if clock[0] < deadline:
-                    assert live.handy.armed
+                assert live.handy.armed
+            clock[0] = deadline + .001
+            transport.connection.notify(packet)
+            if outcome in {'confirm_edge','E'}:
+                result = live.command(Command(ticket=owner,command_id='late',action=outcome,game=live.game.id))
+                assert not live.handy.armed and result['phase']=='edge_hold'
+                await capture.stream.close()
+                return
+            if outcome in {'fault','pause'}:
+                live.apply('resume','resume',rearm_handy=outcome=='fault')
+            else:
+                live.tick()
         assert not live.handy.armed
         assert live.state['phase']=='edge_ready' and live.state['civet_fallback']
-        assert capture.snapshot['handy_motion']['stop_reason'] == ('signal' if lose_signal else 'wait_limit')
+        assert capture.snapshot['handy_motion']['stop_reason'] == ('signal' if outcome=='signal' else 'wait_limit')
         assert live.command(Command(ticket=owner,command_id='manual',action='confirm_edge',
                                     game=live.game.id))['phase']=='edge_hold'
         await capture.stream.close()

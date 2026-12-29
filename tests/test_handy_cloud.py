@@ -1995,6 +1995,8 @@ def test_stroke_changes_recompute_untransmitted_start_and_expired_plans_are_neve
 
 
 def test_service_pro_records_controller_range_and_limits_queued_motion(tmp_path):
+    from types import SimpleNamespace
+
     from edging_hub.civet.capture import CivetCapture
     from edging_hub.civet.transport import SimulatedTransport
 
@@ -2004,12 +2006,12 @@ def test_service_pro_records_controller_range_and_limits_queued_motion(tmp_path)
         live = LiveGame(Store(tmp_path/'game.db'), handy_cloud=cloud, civet=capture)
         capture.begin('service', 'service', 0, parameters={}, with_handy=True)
         live.handy_selected = True
-        live.civet_wait_since, live.civet_handy_wait_s = 70., 30
+        live.civet_wait_since = -400.
         state = dict(phase='edge_ready', civet_wait=True, bpm=60)
         assert live.handy_cutoff(state, None) == 100.
         assert live.handy_cutoff(state, 99.5) == 99.5
         assert live.handy_cutoff(dict(state, phase='edge_hold'), None) is None
-        live.civet_wait_since = 71.
+        live.civet_wait_since = -399.
         cloud.sync(sample(100., stop_at=live.handy_cutoff(state, None)))
         await cloud.step()
         assert remote.playing and cloud.stream.points[-1][0] <= 101.
@@ -2019,9 +2021,14 @@ def test_service_pro_records_controller_range_and_limits_queued_motion(tmp_path)
         assert info['requested'] == cloud.stroke.model_dump()
         assert info['effective'] == cloud.effective_stroke.model_dump()
         assert live.service_motion(dict(state, phase='rest', bpm=0))['stop_reason'] == 'rest'
+        live.game = SimpleNamespace(edge_window=1, edge_context='edge')
+        live.state = dict(state, phase='paused', id='service', elapsed=1., bpm=0)
+        live.sync_civet(live.state)
+        assert capture.snapshot['handy_motion']['stream_active']
         cloud.pause()
         await cloud.step()
-        info = live.service_motion(dict(state, phase='paused'))
+        live.tick()
+        info = capture.snapshot['handy_motion']
         assert info['stop_reason'] == 'paused' and info['stopped'] and not info['stream_active']
 
     asyncio.run(run())
