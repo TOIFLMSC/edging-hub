@@ -171,7 +171,10 @@ class CivetStream:
     def _reset_window(self):
         self._initial_samples.clear()
         self._last_ready_sample = None
-        self._echo_ns = self._last_ready_callback = None
+        self._last_ready_callback = None
+        # A baseline change resets readiness but cannot extend a retained sample's lifetime.
+        if self.sample is None:
+            self._echo_ns = None
         self.baseline_matches = None
 
     def set_baseline(self, pressure_kpa, *, tolerance_kpa):
@@ -231,6 +234,7 @@ class CivetStream:
                 self.other_notifications += 1
             return
         callback = None
+        echo = None
         if timing is not None and "echo_ns" in timing:
             echo = timing.pop("echo_ns")
             callback = timing["callback_ms"]
@@ -274,6 +278,7 @@ class CivetStream:
                               server_interval_ms=round((now-arrival)/1e6, 3))
             self._browser_previous = timing["seq"], timing["callback_ms"], now
         self._publish("pressure", now, local_seq=self._sequence, pressure_kpa=pressure, quality=quality,
+                      **({"echo_ns": echo} if echo is not None else {}),
                       **({"browser": timing} if timing is not None else {}))
 
     def status(self):

@@ -230,6 +230,9 @@ async function run() {
     await page.evaluate(()=>globalThis.civetBluetoothFixture.set(805));
     await page.getByText('Поток активен',{exact:true}).waitFor({timeout:3000});
     await until(async()=>/8,05/.test(await page.locator('[data-civet-pressure]').innerText()));
+    const motion=page.locator('[data-civet-motion]');
+    assert.ok(await motion.evaluate(el=>Number(el.style.getPropertyValue('--civet-compression'))>0));
+    assert.match(await motion.innerText(),/8,05/);
     await until(async()=>/задержка/.test(await page.locator('[data-civet-network]').innerText()));
     await page.waitForTimeout(1100);
     await page.evaluate(()=>globalThis.civetBluetoothFixture.release());

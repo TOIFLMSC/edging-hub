@@ -13,8 +13,7 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account,u
   panel.hidden=true;
   panel.setAttribute('aria-label','Civet');
   panel.innerHTML=`
-    <div class="civet-readout"><div><span data-ble-label hidden>Bluetooth · </span><span data-civet-status role="status"></span></div>
-      <span data-civet-network hidden></span><span data-civet-pressure></span></div>
+    <div class="civet-readout"><div><span data-ble-label hidden>Bluetooth · </span><span data-civet-status role="status"></span></div><span data-civet-network hidden></span><span data-civet-pressure></span></div>
     <canvas width="280" height="78" aria-label="График давления Civet" hidden></canvas>
     <div class="civet-actions">
       <button type="button" data-scan>Найти Civet</button>
@@ -106,7 +105,7 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account,u
     const sample=local.sample, fresh=local.status==='streaming';
     const age=sample?Math.max(0,performance.now()-sample.at):Infinity;
     const show=frame?.control && frame.civet_motion && !frame.civet_blind && !frame.civet_refill;
-    updateMotion(show?{epoch:local,sample:fresh?sample:null,age_ms:age,scale:frame.civet_motion.scale}:null,age);
+    updateMotion(show?{epoch:local,sample:fresh?sample:null,age_ms:age,scale:local.scale}:null,age);
     if (panel.hidden || frame?.civet_blind) return;
     scan.hidden=local.status!=='stale';
     if (!scan.hidden) {

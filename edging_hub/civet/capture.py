@@ -62,10 +62,13 @@ class CivetCapture:
         self.refill = Refill()
 
     def on_sensor_event(self, event):
+        # The callback may predate the current recording even on a fast link.
+        echo = event.pop("echo_ns", None)
+        if echo is not None and self.run and self.enabled and echo < self.record_from_ns:
+            return
         if event["kind"] == "browser_backlog":
             # Never replay delayed telemetry into calibration, control or refill.
-            if (self.run and self.run.mode == "service" and self.enabled and not self.refill.state
-                    and event.pop("echo_ns") >= self.record_from_ns):
+            if self.run and self.run.mode == "service" and self.enabled and not self.refill.state and echo:
                 self.append(event)
             return
         if event["kind"] == "pressure":

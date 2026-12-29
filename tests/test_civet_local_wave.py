@@ -72,6 +72,8 @@ def test_delayed_browser_frames_are_diagnostic_only(tmp_path):
         assert cap.samples and 'browser' not in cap.samples[-1]
         stream.poll(999_000_000)
         assert stream.state == 'streaming'
+        stream.set_baseline(7.9, tolerance_kpa=.2)
+        assert stream.state == 'waiting'
         stream.poll(1_000_000_000)
         assert stream.state == 'stale'
         # Five delayed packets arrive spaced out. They cannot refill the readiness window.
@@ -89,7 +91,18 @@ def test_delayed_browser_frames_are_diagnostic_only(tmp_path):
             peer.uplink((i+5)/10, cap)
             send(i, i*100-400, i*100+550, i*100+500)
         assert stream.state == 'streaming'
+        # A packet younger than 500 ms can still predate recording consent.
+        cap.change_recording(False)
+        peer.uplink(2.60, cap)
+        cap.change_recording(True)
+        cap.record_from_ns = 2_650_000_000
+        send(21, 1700, 2700, 2600)
+        peer.uplink(2.7, cap)
+        send(22, 1800, 2800, 2700)
+        assert "echo_ns" not in cap.samples[-1]
         _, rows = decode_recording(await cap.log.export('g'))
+        recorded = [r['browser']['seq'] for r in rows if r['kind']=='pressure']
+        assert 21 not in recorded and 22 in recorded
         backlog = [r for r in rows if r['kind']=='browser_backlog']
         assert len(backlog)==5 and all(r['browser']['age_bound_ms']==500 for r in backlog)
         assert backlog[0]['browser']['wave']==dict(status='rejected',v2=False,v21=True,held_ms=400)

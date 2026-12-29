@@ -5,6 +5,7 @@ export function civetLocal(ws,changed){
   const samples=[], queue=[], sent=new Map(), wave=new LocalWave();
   let active=false, closed=false, clock=0, lastAck=0, acknowledgedAt=null, server=null;
   let serverAt=null, first=null;
+  let scale=null, game=null;
   let ready=0, lastReady=-Infinity, generation=0, last=null, observe=null, sequence=0, flushTimer;
   const reset=()=>{
     samples.length=0;
@@ -24,6 +25,7 @@ export function civetLocal(ws,changed){
   return {
     samples,
     get sample(){return last;},
+    get scale(){return scale;},
     get active(){return active;},
     get status(){
       if (!last) return 'waiting';
@@ -40,6 +42,13 @@ export function civetLocal(ws,changed){
       return server.state==='streaming'?'на связи':'проверка';
     },
     update(frame){
+      const id=frame.control?frame.state?.id:null;
+      if (id!==game || frame.civet_refill) scale=null;
+      game=id;
+      const reference=frame.civet_motion?.scale;
+      if (reference && (!scale || !reference.provisional)) scale=reference;
+      if (!scale && id && last && frame.civet_motion && !frame.civet_refill)
+        scale={baseline_kpa:last.pressure_kpa,span_kpa:2,provisional:true};
       const info=frame.civet_uplink;
       if (!info) return;
       server=info;
