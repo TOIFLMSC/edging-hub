@@ -45,7 +45,7 @@ export async function connectTelegram(api, refresh) {
   dialog.oncancel = event => { if (busy) event.preventDefault(); };
   dialog.onclose = () => { clearInterval(timer); clearTimeout(qrTimer); form.reset(); dialog.remove(); refresh(); };
 
-  function render(status) {
+  function render(status, manual = false) {
     const current = ++view;
     clearTimeout(qrTimer);
     const {state, delivery, next_delivery:next} = status;
@@ -61,6 +61,8 @@ export async function connectTelegram(api, refresh) {
       form.append(label);
       return input;
     }
+    const saved = state === 'disconnected' && status.saved_app;
+    const useSaved = saved && !manual;
     let endpoint, submitText;
     if (state === 'qr') {
       const image = el('img', undefined, 'telegram-login-qr');
@@ -100,6 +102,8 @@ export async function connectTelegram(api, refresh) {
       field('Пароль двухэтапной аутентификации', 'password', 'password');
       endpoint = 'password';
       submitText = 'Войти';
+    } else if (useSaved) {
+      form.append(el('p','Данные приложения Telegram сохранены. Откройте QR-код и отсканируйте его телефоном.'));
     } else {
       const guide = el('p');
       const link = el('a', 'my.telegram.org');
@@ -126,19 +130,23 @@ export async function connectTelegram(api, refresh) {
     if (form.querySelector('input')) controls.append(submit);
     controls.append(close);
     if (state === 'disconnected' || state === 'code') {
-      controls.append(action('Войти по QR-коду', () => {
+      const qr = action('Войти по QR-коду', () => {
         const data = {};
-        if (state === 'disconnected') {
+        if (state === 'disconnected' && !useSaved) {
           const {api_id,api_hash} = form.elements;
-          if (!status.saved_app || api_id.value || api_hash.value) {
-            if (!api_id.reportValidity() || !api_hash.reportValidity()) return;
-            data.app = {api_id:Number(api_id.value),api_hash:api_hash.value};
-          }
+          if (!api_id.reportValidity() || !api_hash.reportValidity()) return;
+          data.app = {api_id:Number(api_id.value),api_hash:api_hash.value};
         }
         send('login/qr',data);
-      }));
-      if (state === 'disconnected' && status.saved_app)
-        form.append(el('p','Для входа по QR можно использовать уже сохранённые API ID и hash. Поля можно оставить пустыми.'));
+      });
+      if (useSaved) {
+        qr.classList.add('primary');
+        controls.prepend(qr);
+        controls.append(action('Ввести данные вручную', () => render(status, true)));
+      } else {
+        controls.append(qr);
+        if (saved) controls.append(action('Вернуться к сохранённым данным', () => render(status)));
+      }
     }
     if (state === 'code' && next) {
       const retry = action('', () => send('login/resend', {}));
@@ -189,7 +197,7 @@ export async function connectTelegram(api, refresh) {
       }
       send('login/' + endpoint, data);
     };
-    (form.querySelector('input') || close).focus();
+    (form.querySelector('input') || (useSaved && controls.firstElementChild) || close).focus();
   }
   form.append(el('p','Проверяем состояние входа…'), close);
   dialog.showModal();
