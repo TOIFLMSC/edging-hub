@@ -344,12 +344,14 @@ class CivetCapture:
             self.pending.clear()
             self.episode_anchored = False
 
-    def sync(self, state, *, handy, window=None, edge_context=None):
+    def sync(self, state, *, handy, window=None, edge_context=None, handy_motion=None):
         current = self.run
         if current is None or current.game_id != state["id"]:
             return
         signature = {key: state.get(key) for key in ("phase", "bpm", "event", "pattern", "auto_confirm")}
         signature["handy"] = handy
+        if handy_motion is not None:
+            signature["handy_motion"] = handy_motion
         signature["episode_id"] = self.episode_id if self.episode_anchored else None
         if state["phase"] == "edge_ready":
             signature["edge_context"] = edge_context

@@ -184,6 +184,15 @@ async function run() {
     await page.getByText('Поток активен',{exact:true}).waitFor();
     await page.getByLabel('Сервисная сессия Civet',{exact:true}).check();
     await page.getByText(/Wave v2 и v2.1 · Только запись/).waitFor();
+    const limit=page.getByLabel('Ожидание Edge с Handy',{exact:true});
+    assert.equal(await limit.inputValue(),'10');
+    await limit.selectOption('180');
+    const blind=page.getByLabel('Слепой контрольный прогон',{exact:true});
+    await blind.check();
+    assert.equal(await limit.isVisible(),false);
+    await blind.uncheck();
+    assert.equal(await limit.inputValue(),'10');
+    await limit.selectOption('180');
     await button('Начать сессию').click();
     await until(async()=>(await (await page.request.get(url+'/fixture/handy')).json()).position!==null);
     const recording=(await (await page.request.get(url+'/api/civet')).json()).recording;
@@ -193,6 +202,8 @@ async function run() {
       const pressure=timeline.events.filter(e=>e.kind==='pressure');
       if (pressure.length<5) return false;
       assert.deepEqual(timeline.events[0].observers,['wave_v2','wave_v2_1']);
+      assert.equal(timeline.events[0].parameters.civet_handy_wait_s,180);
+      assert.ok(timeline.events.some(e=>e.kind==='game_state' && e.handy_motion?.armed));
       assert.ok(pressure.every(e=>e.browser.callback_ms>0 && e.browser.seq_delta===1 &&
         e.browser.interval_ms>0 && e.browser.server_interval_ms>0 && e.wave_trace.status==='warmup'));
       return pressure.some(e=>e.browser.indicator==='fresh');

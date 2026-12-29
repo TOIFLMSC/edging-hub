@@ -25,6 +25,14 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account) 
     <label class="toggle" data-civet-service-label hidden><input type="checkbox" data-civet-service disabled>Сервисная сессия Civet</label>
     <small data-wave-info hidden>Wave v2 и v2.1 · Только запись. Edge подтверждаешь вручную.</small>
     <label class="toggle" data-civet-blind-label hidden><input type="checkbox" data-civet-blind>Слепой контрольный прогон</label>
+    <div data-handy-wait-panel hidden>
+      <label class="field"><span>Ожидание Edge с Handy</span><select data-handy-wait aria-label="Ожидание Edge с Handy">
+        <option value="10">10 секунд</option><option value="30">30 секунд</option>
+        <option value="60">1 минута</option><option value="120">2 минуты</option>
+        <option value="180">3 минуты</option>
+      </select></label>
+      <small>Если не нажать «Да» за это время, Handy остановится. Лимит действует на каждый Edge в этой сессии.</small>
+    </div>
     <label class="field" data-civet-mode-label><span>Режим Civet</span><select data-civet-use>
       <option value="record">Запись</option><option value="prompt">Подсказки</option>
       <option value="auto">Авто-Да по проверенному профилю</option></select></label>
@@ -34,6 +42,7 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account) 
   const pressure=q('[data-civet-pressure]');
   const recording=q('[data-civet-recording]'), service=q('[data-civet-service]');
   const blind=q('[data-civet-blind]');
+  const handyWait=q('[data-handy-wait]');
   const connect=q('[data-connect]'), disconnect=q('[data-disconnect]'), scan=q('[data-scan]');
   let activeGame=false, busy=false, timer, expiry, epoch=0, available=false, current=null, observedAt=0;
   let statusLatency=0;
@@ -45,6 +54,7 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account) 
   panel.append(calibration.root);
   calibration.update(false,false,false);
   service.onchange=()=>{if (current) render(current,{received:false});};
+  blind.onchange=service.onchange;
 
   function text(node,value) { if (node.textContent!==value) node.textContent=value; }
 
@@ -111,6 +121,9 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account) 
     q('[data-civet-recording-label]').hidden=!connected && !activeGame;
     q('[data-civet-service-label]').hidden=!connected || activeGame || !recording.checked;
     q('[data-civet-blind-label]').hidden=!service.checked || activeGame;
+    const timed=service.checked && !blind.checked && usesHandy() && !activeGame;
+    q('[data-handy-wait-panel]').hidden=!timed;
+    if (!timed) handyWait.value='10';
     use.disabled=activeGame || service.checked;
     q('[data-civet-mode-label]').hidden=service.checked;
     q('[data-wave-info]').hidden=activeGame || !service.checked;
@@ -207,6 +220,7 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account) 
     panel,
     show,
     startOptions:()=>({civet_mode:available && service.checked ? 'service' : 'battle',
+      civet_handy_wait_s:available && service.checked && !blind.checked && usesHandy()?Number(handyWait.value):10,
       civet_blind:blind.checked,civet_use:available && !service.checked?use.value:'record',
       ...(browserMode && bluetooth.expectedLink ? {civet_browser_link:bluetooth.expectedLink} : {})}),
     reconnect:()=>browserMode ? bluetooth.connect({reuse:true}) : api('civet/refill/reconnect','POST',auth()),

@@ -1994,6 +1994,39 @@ def test_stroke_changes_recompute_untransmitted_start_and_expired_plans_are_neve
     asyncio.run(run())
 
 
+def test_service_pro_records_controller_range_and_limits_queued_motion(tmp_path):
+    from edging_hub.civet.capture import CivetCapture
+    from edging_hub.civet.transport import SimulatedTransport
+
+    async def run():
+        now, remote, cloud = await prepare(ProMockCloud())
+        capture = CivetCapture(tmp_path/'civet.db', SimulatedTransport())
+        live = LiveGame(Store(tmp_path/'game.db'), handy_cloud=cloud, civet=capture)
+        capture.begin('service', 'service', 0, parameters={}, with_handy=True)
+        live.handy_selected = True
+        live.civet_wait_since, live.civet_handy_wait_s = 70., 30
+        state = dict(phase='edge_ready', civet_wait=True, bpm=60)
+        assert live.handy_cutoff(state, None) == 100.
+        assert live.handy_cutoff(state, 99.5) == 99.5
+        assert live.handy_cutoff(dict(state, phase='edge_hold'), None) is None
+        live.civet_wait_since = 71.
+        cloud.sync(sample(100., stop_at=live.handy_cutoff(state, None)))
+        await cloud.step()
+        assert remote.playing and cloud.stream.points[-1][0] <= 101.
+        now[0] += .1
+        info = live.service_motion(state)
+        assert info['stream_active'] and not info['stopped']
+        assert info['requested'] == cloud.stroke.model_dump()
+        assert info['effective'] == cloud.effective_stroke.model_dump()
+        assert live.service_motion(dict(state, phase='rest', bpm=0))['stop_reason'] == 'rest'
+        cloud.pause()
+        await cloud.step()
+        info = live.service_motion(dict(state, phase='paused'))
+        assert info['stop_reason'] == 'paused' and info['stopped'] and not info['stream_active']
+
+    asyncio.run(run())
+
+
 def test_scheduled_resume_uses_the_same_first_tick_in_browser_and_handy():
     meter = Metronome()
     meter.update('steady', 60, 'play', 100)

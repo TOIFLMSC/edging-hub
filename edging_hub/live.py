@@ -47,6 +47,7 @@ class Command(BaseModel):
     handy_connection: str | None = Field(default=None, max_length=64)
     civet_mode: Literal["battle", "service"] = "battle"
     civet_blind: bool = False
+    civet_handy_wait_s: int = Field(default=10, strict=True, ge=10, le=180)
     civet_use: Literal["record","prompt","auto"] = "record"
     civet_candidate: str | None = Field(default=None, max_length=64)
     civet_browser_link: str | None = Field(default=None, min_length=1, max_length=64)
@@ -66,6 +67,8 @@ class LiveGame:
         self.civet = civet
         self.civet_hint = None
         self.civet_wait_since = None
+        self.civet_handy_wait_s = 10
+        self.civet_stop_reason = None
         self.civet_refill_commands = set()
         self.civet_browser = civet is not None and isinstance(civet.stream.transport, BrowserTransport)
         self.civet_handy_device = None
@@ -244,12 +247,13 @@ class LiveGame:
                 self.meter.sync_game(self.game, state, now)
                 cloud.stop()
                 return True
-            if not cloud.needs_start_before(self.meter.game_stop_at(self.game, state, now)):
+            cutoff = self.handy_cutoff(state, self.meter.game_stop_at(self.game, state, now))
+            if not cloud.needs_start_before(cutoff):
                 return False
             self.handy_wait_from = now
         start_at = cloud.prepared_start
         if start_at is None:
-            cloud.sync({'moving': True, 'clock': now, 'prepare': True})
+            cloud.sync({'moving': True, 'clock': now, 'prepare': True, 'stop_at': self.handy_cutoff(state, None)})
             return True
         if start_at != self.handy_start_at:
             self.meter.sync_game(self.game, state, start_at, scheduled_start=True,
@@ -280,9 +284,16 @@ class LiveGame:
     def check_clock_context(self, context):
         return self.clock_context() == context
 
+    def handy_cutoff(self, state, cutoff):
+        if self.civet_wait_since is not None and state["phase"] == "edge_ready" and state.get("civet_wait"):
+            deadline = self.civet_wait_since + self.civet_handy_wait_s
+            return deadline if cutoff is None else min(cutoff, deadline)
+        return cutoff
+
     def handy_frame(self, state, now, **options):
         frame = self.meter.motion_frame(now, **options)
         if self.handy_cloud:
+            frame["stop_at"] = self.handy_cutoff(state, frame.get("stop_at"))
             # Internal only. A new controller, event or Civet stream invalidates a restart.
             frame['context'] = self.clock_context()
         if state["phase"] in Session.FULL_MOTION_PHASES:
@@ -331,6 +342,36 @@ class LiveGame:
         self.stop_handy(now)
         return True
 
+    def service_motion(self, state):
+        """Controller intent and acknowledged plan, never a measured shaft position."""
+        run = self.civet.run
+        if not run or run.mode != "service" or not run.with_handy:
+            return None
+        cloud = self.handy_cloud
+        reason = None
+        if self.civet_handy_lost:
+            reason = "signal"
+        elif cloud and cloud.faulted:
+            reason = "fault"
+        elif state.get("civet_fallback"):
+            reason = self.civet_stop_reason
+        elif state["phase"] == "finished":
+            reason = "finished"
+        elif not self.handy_selected or not self.handy.armed:
+            reason = "disabled"
+        elif state["phase"] == "paused":
+            reason = "refill" if self.civet.refill.state else "paused"
+        elif not state["bpm"]:
+            reason = "rest" if state["phase"] == "rest" else "scheduled"
+        elif cloud and cloud.recovering:
+            reason = "recovery"
+        effective = cloud.effective_stroke if cloud else None
+        return dict(armed=self.handy.armed, requested=self.handy.stroke.model_dump(),
+                    effective=effective.model_dump() if effective else None,
+                    stop_reason=reason, recovering=bool(cloud and cloud.recovering),
+                    stream_active=cloud.playing if cloud else self.handy.position is not None,
+                    stopped=cloud.stop_confirmed if cloud else self.handy.position is None)
+
     def sync(self, state, now):
         civet_lost = self.stop_after_civet_loss(now)
         failed = self.handy_cloud is not None and self.handy_selected and self.handy_cloud.faulted
@@ -349,10 +390,15 @@ class LiveGame:
         if cue and (previous.get('id') != state['id'] or previous.get('outcome_cue') != cue):
             kind, count = cue
             self.outcome_effects.append(dict(id=f"{state['id']}:{kind}:{count}", kind=kind, at=now))
+        if state["phase"] == "edge_ready" and state.get("civet_wait"):
+            if self.civet_wait_since is None:
+                self.civet_wait_since = now
+        elif state["phase"] != "paused":
+            self.civet_wait_since = self.civet_stop_reason = None
         self.state = state
         if self.civet is not None:
             self.civet.sync(state, handy=self.handy_selected, window=self.game.edge_window,
-                            edge_context=self.game.edge_context)
+                            edge_context=self.game.edge_context, handy_motion=self.service_motion(state))
         if self.handy_cloud is not None and self.sync_handy_start(state, now):
             return state
         self.meter.sync_game(self.game, state, now)
@@ -472,8 +518,10 @@ class LiveGame:
         if waiting:
             if self.civet_wait_since is None:
                 self.civet_wait_since = now
-            if (self.handy_selected and (status["state"] != "streaming" or now-self.civet_wait_since >= 10)
+            if (self.handy_selected and (status["state"] != "streaming" or
+                    now-self.civet_wait_since >= self.civet_handy_wait_s)
                     and not self.state.get("civet_fallback")):
+                self.civet_stop_reason = "signal" if status["state"] != "streaming" else "wait_limit"
                 self.stop_handy(now)
                 self.sync(self.game.civet_fallback(at=self.game_time(now)),now)
         else:
@@ -590,12 +638,18 @@ class LiveGame:
                                       full_bpm=self.full_bpm if cmd.handy and self.handy_cloud else None)
             self.started = perf_counter()
             if self.civet is not None:
-                parameters = preset.model_dump(mode="json", exclude={"name", "description", "media"})
+                parameters = {"preset": preset.model_dump(mode="json", exclude={"name", "description", "media"}),
+                              "revision": revision, "max_bpm": cap}
                 use = cmd.civet_use
                 if use == "auto" and self.civet.stream.state not in CONNECTED:
                     use = "prompt"
+                self.civet_handy_wait_s = 10
+                if cmd.civet_mode == "service" and cmd.handy:
+                    if not cmd.civet_blind:
+                        self.civet_handy_wait_s = cmd.civet_handy_wait_s
+                    parameters["civet_handy_wait_s"] = self.civet_handy_wait_s
                 self.civet.begin(self.game.id, cmd.civet_mode, perf_counter_ns(),
-                                 parameters={"preset": parameters, "revision": revision, "max_bpm": cap},
+                                 parameters=parameters,
                                  enabled=recording, blind=cmd.civet_blind and cmd.civet_mode == "service",
                                  use=use, with_handy=cmd.handy)
                 self.game.use_civet_wait(cmd.civet_mode == "service" or self.civet.allowed("edge",handy=cmd.handy))
