@@ -197,7 +197,8 @@ async def forum_scan_start(client, target, latest):
 class Telegram:
     CATALOG_TTL = 300
 
-    def __init__(self, profile: Path):
+    def __init__(self, profile: Path, *, keep_application=False):
+        self.keep_application = keep_application
         self.directory = Path(profile) / "telegram"
         self.config = self.directory / "application.json"
         self._client = None
@@ -515,7 +516,8 @@ class Telegram:
                 self._checked = False
                 self._clear_challenge()
                 self._clear_catalog()
-                self.config.unlink(missing_ok=True)
+                if not self.keep_application:
+                    self.config.unlink(missing_ok=True)
             return self._snapshot()
 
     async def source_page(self, expected_account, cursor=None, *, folders=False):
