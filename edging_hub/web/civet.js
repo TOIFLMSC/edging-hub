@@ -252,6 +252,7 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account,u
     panel,
     get localActive(){return Boolean(bluetooth.local?.active);},
     handoff:(...args)=>bluetooth.handoff(...args),
+    reset:()=>bluetooth.reset(),
     show,
     startOptions:()=>({civet_mode:available && service.checked ? 'service' : 'battle',
       civet_blind:blind.checked,civet_use:available && !service.checked?use.value:'record',

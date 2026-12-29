@@ -5,10 +5,11 @@ function deadline(seconds,at,wall){
   return {until:at+seconds*1000,wall:wall+seconds*1000};
 }
 
-export function browserSession(remote,account,ticket,audio,civet,draw,notice) {
+export function browserSession(remote,account,ticket,audio,civet,draw,notice,leave) {
   let worker,boot,serial=0,scope,handy,active=false,disposed=false,failed=false;
   let interval,flushing=false,pending=null,sequence=0,closing=false,abandon=false;
   let lastAck,finished,resolveFinish,problem='',sensor=false;
+  let retiring=false,shutdownTimer,retryAt=0;
   const waiting=new Map(),chunks=[];
   const post=data=>worker?.postMessage(data);
   function request(type,data={}){
@@ -21,10 +22,31 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice) {
   }
   function terminate(){
     clearInterval(interval);
+    clearTimeout(shutdownTimer);
     worker?.terminate();
     worker=boot=null;
+    scope=pending=null;
+    chunks.length=0;
     for (const call of waiting.values()) call.reject(Error('Игра остановлена'));
     waiting.clear();
+  }
+  // A revoked profile cannot use its old transport, even for the last batch.
+  // Keep the worker only for the bounded Stop/Flush/readback window.
+  async function retire(message){
+    if(retiring)return;
+    retiring=failed=true;
+    problem=message;
+    clearInterval(interval);
+    if(!disposed)notice(message);
+    let quiet=false,timer;
+    try{
+      const timeout=new Promise(resolve=>{timer=setTimeout(()=>resolve(false),12000);});
+      quiet=await Promise.race([request('retire'),timeout]);
+    }catch{ /* A crashed worker cannot confirm Stop. */ }
+    clearTimeout(timer);
+    terminate();
+    resolveFinish?.(false);
+    if(!disposed)leave(message+(quiet?'':' Проверьте остановку Handy.'));
   }
   function pulse(){
     post({type:'pulse',visible:!disposed && !document.hidden,at:now(),sound:audio()});
@@ -36,7 +58,8 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice) {
         problem='Движок остановлен. Проверьте остановку Handy перед новым запуском.';
         failed=true;
         notice(problem);
-        terminate();
+        if(active)void retire(problem);
+        else terminate();
       };
       worker.onmessage=({data})=>{
         if(data.id){
@@ -45,10 +68,9 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice) {
           if(data.error)call?.reject(Error(data.error));
           else call?.resolve(data.value);
         } else if(data.expired || data.fatal){
-          failed=true;
-          problem=data.expired?'Время подключения истекло. Завершите сессию.':'Ошибка движка. Проверьте остановку Handy.';
-          notice(problem);
-        } else if (data.frame && !disposed){
+          void retire(data.expired?'Истёк срок управления. Последние данные могли не сохраниться.':
+            'Ошибка движка. Последние данные могли не сохраниться.');
+        } else if (data.frame && !disposed && !retiring){
           const f=data.frame;
           f.browser_local=true;
           f.browser_network=now()-lastAck;
@@ -62,13 +84,14 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice) {
     return boot;
   }
   async function flush(){
-    if(flushing || !scope) return;
+    if(flushing || !scope || retiring || now()<retryAt) return;
     flushing=true;
     try{
       do{
         if(!pending) {
           if(!chunks.length){
             const {rows,events,...snapshot}=await request('snapshot');
+            if(retiring || !scope)return;
             // Large BLE backlogs must fit through the reverse proxy, including after a lost ACK.
             do{
               const batch={...snapshot,rows:rows.splice(0,100),events:events.splice(0,100)};
@@ -79,14 +102,15 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice) {
         }
         const at=now(), wall=Date.now();
         const ack=await remote('browser/sync','POST',pending,undefined,AbortSignal.timeout(10000));
+        if(retiring || !scope)return;
         if(ack.seq!==pending.seq) throw Error('Неверный номер пакета');
         const unconfirmed=pending.unconfirmed;
         pending=null;
         if(ack.closed) {
           scope=null;
           terminate();
-          resolveFinish();
-          if(unconfirmed)window.alert('Облако не подтвердило остановку Handy. Проверьте устройство перед следующей игрой.');
+          resolveFinish(true);
+          if(unconfirmed && !disposed)window.alert('Облако не подтвердило остановку Handy. Проверьте устройство перед следующей игрой.');
           if(abandon) active=false;
           return;
         }
@@ -95,18 +119,16 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice) {
         if(closing && !abandon) await delay(200);
       }while(chunks.length || (closing && scope && !abandon && now()-lastAck<2000));
     }catch(err){
-      if([401,403,409,413,422].includes(err.status)){
-        failed=true;
-        post({type:'halt'});
-        problem='Сохранение отклонено. Игра приостановлена. '+err.message;
-        notice(problem);
+      retryAt=now()+1000;
+      if(disposed || [401,403,409,413,422].includes(err.status)){
+        void retire('Сервер отклонил запись. Последние данные могли не сохраниться.');
       }else if(closing) notice('Ждём подтверждение сохранения. Оставьте вкладку открытой.');
     }finally{flushing=false;}
   }
   async function start(body){
     if(active || disposed)throw Error('Сессия уже запущена');
     active=true;
-    sequence=0;
+    sequence=retryAt=0;
     abandon=closing=failed=false;
     problem='';
     finished=new Promise(resolve=>{resolveFinish=resolve;});
@@ -116,6 +138,7 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice) {
       if(disposed) throw Error('Запуск отменён');
       const at=now(),wall=Date.now();
       const spec=await remote('browser/start','POST',body);
+      if(disposed || retiring)throw Error('Запуск отменён');
       scope={game:spec.game,access:spec.access};
       sensor=Boolean(spec.sensor);
       lastAck=at;
@@ -133,6 +156,7 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice) {
       pulse();
       return await request('command',{body});
     }catch(err){
+      if(retiring)throw err;
       if(scope){
         notice(err.message);
         abandon=closing=true;
@@ -140,6 +164,7 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice) {
         post({type:'halt'});
         clearInterval(interval);
         interval=setInterval(flush,1200);
+        shutdownTimer=setTimeout(()=>retire('Запуск отменён. Сервер не подтвердил завершение.'),15000);
         void flush();
       }else{
         active=false;
@@ -149,6 +174,7 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice) {
     }
   }
   async function api(path,method='GET',data,...args){
+    if(retiring)throw Error(problem);
     if(!active){
       const result=await remote(path,method,data,...args);
       if(path==='handy' && method==='GET') handy=result;
@@ -185,11 +211,13 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice) {
     hide(){post({type:'halt'});},
     dispose(){
       disposed=true;
-      if(!active) terminate();
-      else if(scope){
+      if(!scope) terminate();
+      else {
         pulse();
         post({type:'halt'});
         abandon=closing=true;
+        clearTimeout(shutdownTimer);
+        shutdownTimer=setTimeout(()=>retire('Вкладка закрыта'),3000);
         void flush();
       }
     }

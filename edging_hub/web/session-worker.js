@@ -88,9 +88,11 @@ self.onmessage=async({data})=>{
       if(initialized && running) engine.guard(ready());
     } else if(type==='sample') {
       if(initialized)engine.sample(data.bytes,now()-data.at);
-    } else if(type==='shutdown') {
+    } else if(type==='retire') {
+      stopped=true;
+      running=false;
       clearInterval(timer);
-      self.close();
+      value=initialized && await call(data);
     } else {
       if(type==='command' && ['play','resume'].includes(data.body.action)) {
         if(stopped || now()>=lease || Date.now()>=wallEnd || (data.body.handy && !ready()))

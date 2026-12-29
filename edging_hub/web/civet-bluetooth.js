@@ -54,6 +54,10 @@ export function civetBluetooth(account,getTicket,changed) {
       expectedLink=null;
       disconnect(link);
     },
+    reset(){
+      handover=null;
+      this.close();
+    },
     async connect({reuse=false}={}) {
       if (!navigator.bluetooth) throw Error('Откройте Edging Hub в Chrome с поддержкой Web Bluetooth');
       const ticket=getTicket(), attempt=++generation;

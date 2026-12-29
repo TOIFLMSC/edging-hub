@@ -234,6 +234,12 @@ class Engine:
                 self.live.meter.volume = data['value']/100
         elif kind == 'halt':
             self.halt()
+        elif kind == 'retire':
+            self.halt()
+            if self.cloud:
+                await self.cloud.wait_for_stop()
+                return self.cloud.stop_confirmed
+            return True
         elif kind == 'snapshot':
             return self.drain()
         return None

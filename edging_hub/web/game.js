@@ -105,12 +105,18 @@ const firstMediaWait=3200;
 
 export function openGame(main, preset, remote, back, showResult, notifyRepost, getForecast, account) {
   const local=browserSession(remote,account,()=>ticket,()=>sound.ready,{
-    handoff:(...args)=>civet.handoff(...args),close:()=>civet.close()
+    handoff:(...args)=>civet.handoff(...args),close:()=>civet.reset()
   },(data,at)=>{
     serverClock.observe(at,data.visual_clock,at);
     render(data);
     if(document.hidden)syncSound(performance.now(),soundFrameLifetime);
-  },message=>{error.textContent=message;});
+  },message=>{error.textContent=message;},message=>{
+    if(!disposed){
+      sound.silence();
+      window.alert(message);
+      back();
+    }
+  });
   const api=local.api;
   const stage = el('section',undefined,'game-stage');
   stage.innerHTML = `
@@ -854,7 +860,7 @@ export function openGame(main, preset, remote, back, showResult, notifyRepost, g
     try {
       if(local.active){
         q('[data-storage]').textContent='Сохраняем результат…';
-        await local.finish();
+        if(!await local.finish())return;
       }
       await showResult(gameId);
     } catch(err) {ending=false;error.textContent=err.message;}
