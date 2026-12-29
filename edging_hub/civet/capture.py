@@ -42,6 +42,7 @@ class CivetCapture:
         self.run = None
         self.observer = None
         self.observed_gaps = 0
+        self.record_from_ns = 0
         self.enabled = False
         self.pending = deque(maxlen=self.log.capacity)
         self.pending_truncated = False
@@ -61,6 +62,12 @@ class CivetCapture:
         self.refill = Refill()
 
     def on_sensor_event(self, event):
+        if event["kind"] == "browser_backlog":
+            # Never replay delayed telemetry into calibration, control or refill.
+            if (self.run and self.run.mode == "service" and self.enabled and not self.refill.state
+                    and event.pop("echo_ns") >= self.record_from_ns):
+                self.append(event)
+            return
         if event["kind"] == "pressure":
             if self.run is not None:
                 if self.refill.update(event, self.live_phase):
@@ -159,6 +166,7 @@ class CivetCapture:
         if self.observer is not None:
             use = "record"
         self.run = Run(game_id, mode, at, parameters, blind, use, with_handy)
+        self.record_from_ns = at
         self.refill = Refill()
         self.profiles = self.calibration.active.copy()
         self.detectors = {}
@@ -330,6 +338,7 @@ class CivetCapture:
             self.observer.reset()
         self.snapshot = None
         now = perf_counter_ns()
+        self.record_from_ns = now
         if self.log.active is not None:
             if enabled:
                 self.log.append(dict(kind="recording_resumed", received_ns=now))

@@ -38,7 +38,17 @@ async function run() {
     browser=await chromium.launch({channel:'chrome',headless:true});
     const page=await browser.newPage({viewport:{width:1280,height:800}});
     await page.addInitScript(()=>{
-      let timer=null, choices=0;
+      let timer=null, choices=0, reading=790;
+      const send=WebSocket.prototype.send;
+      let stalled=false;
+      const pending=[];
+      WebSocket.prototype.send=function(payload){
+        if (stalled && this.url.endsWith('/api/civet/ws') && typeof payload!=='string') {
+          pending.push([this,payload]);
+          return;
+        }
+        send.call(this,payload);
+      };
       const writes=[];
       const notifications=new EventTarget();
       notifications.startNotifications=async()=>notifications;
@@ -52,6 +62,7 @@ async function run() {
           timer=setInterval(()=>{
             const data=Uint8Array.of(208,1,0,0,0,0,0,0,22,3,0,0,0,0,0,0,0);
             notifications.value=new DataView(data.buffer);
+            notifications.value.setInt16(8,reading,true);
             notifications.dispatchEvent(new Event('characteristicvaluechanged'));
           },100);
         }
@@ -80,6 +91,8 @@ async function run() {
         return device;
       }},configurable:true});
       globalThis.civetBluetoothFixture={writes,get choices(){return choices;},
+        set(value){reading=value;}, stall(){stalled=true;},
+        release(){stalled=false;for(const [ws,data] of pending.splice(0)) send.call(ws,data);},
         stopSamples:()=>clearInterval(timer),drop:()=>device.gatt.disconnect()};
     });
     const pageErrors=[];
@@ -120,14 +133,15 @@ async function run() {
       observer.observe(status,{childList:true});
       globalThis.stopCivetPanelTracking=()=>observer.disconnect();
     });
-    await page.route('**/api/civet',delayPanel);
-    await until(()=>responses>=4);
+    const pollRoute='**/api/civet?summary=true';
+    await page.route(pollRoute,delayPanel);
+    await until(()=>responses>=4,8000);
     await page.evaluate(()=>globalThis.stopCivetPanelTracking());
-    await page.unroute('**/api/civet',delayPanel);
+    await page.unroute(pollRoute,delayPanel);
     assert.deepEqual(unstablePanel,[],'Polling latency must not hide a healthy Civet stream');
     let snapshotState, snapshotDelivered=false;
     const {promise:releaseSnapshot,resolve:release}=Promise.withResolvers();
-    await page.route('**/api/civet',async route=>{
+    await page.route(pollRoute,async route=>{
       const response=await route.fetch();
       snapshotState=(await response.json()).state;
       await releaseSnapshot;
@@ -136,6 +150,12 @@ async function run() {
     },{times:1});
     await until(()=>snapshotState!==undefined);
     assert.equal(snapshotState,'streaming');
+    await page.evaluate(()=>globalThis.civetBluetoothFixture.set(812));
+    await page.waitForTimeout(1350);
+    assert.match(await page.locator('[data-civet-pressure]').innerText(),/8,12/);
+    assert.equal(await page.locator('[data-civet-status]').innerText(),'Поток активен');
+    assert.ok(await graph.isVisible());
+    await page.evaluate(()=>globalThis.civetBluetoothFixture.set(790));
     const expireSnapshot=new Promise(resolve=>setTimeout(resolve,1100));
     await page.evaluate(()=>globalThis.civetBluetoothFixture.stopSamples());
     await page.getByText('Нет актуального давления',{exact:true}).waitFor();
@@ -197,15 +217,29 @@ async function run() {
       assert.ok(timeline.events.some(e=>e.kind==='game_state' && e.handy_motion?.armed));
       assert.ok(pressure.every(e=>e.browser.callback_ms>0 && e.browser.seq_delta===1 &&
         e.browser.interval_ms>0 && e.browser.server_interval_ms>0 && e.wave_trace.status==='warmup'));
+      assert.ok(pressure.some(e=>e.browser.wave?.status==='warmup'));
       return pressure.some(e=>e.browser.indicator==='fresh');
     });
-    await page.evaluate(()=>globalThis.civetBluetoothFixture.drop());
+    await page.evaluate(()=>globalThis.civetBluetoothFixture.stall());
     await page.getByText('Связь с Civet потеряна. Управление Handy отключено.',{exact:true}).waitFor();
     await button('P · Продолжить').waitFor();
     const halted=await (await page.request.get(url+'/fixture/handy')).json();
     assert.equal(halted.position,null);
     assert.ok(halted.stops>0);
     await button('Civet').click();
+    await page.evaluate(()=>globalThis.civetBluetoothFixture.set(805));
+    await page.getByText('Поток активен',{exact:true}).waitFor({timeout:3000});
+    await until(async()=>/8,05/.test(await page.locator('[data-civet-pressure]').innerText()));
+    await until(async()=>/задержка/.test(await page.locator('[data-civet-network]').innerText()));
+    await page.waitForTimeout(1100);
+    await page.evaluate(()=>globalThis.civetBluetoothFixture.release());
+    await until(async()=>(await (await page.request.get(url+'/api/civet')).json()).state==='streaming');
+    await until(async()=>{
+      const timeline=await (await page.request.get(url+'/api/civet/calibration/observe/'+recording)).json();
+      return timeline.events.some(e=>e.kind==='browser_backlog' && e.browser.age_bound_ms>=500);
+    });
+    assert.equal((await (await page.request.get(url+'/fixture/handy')).json()).position,null);
+    await page.evaluate(()=>globalThis.civetBluetoothFixture.drop());
     await button('Подключить Civet по Bluetooth').click();
     await page.getByText('Поток активен',{exact:true}).waitFor();
     assert.ok(await button('P · Продолжить').isVisible());

@@ -186,7 +186,7 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
   handy.form.classList.add('glass');
   handy.form.hidden=true;
   stage.append(handy.form);
-  const civet=civetPanel(api,q('[data-open-civet]'),()=>ticket,()=>gameId,handy.usesHandy,account);
+  const civet=civetPanel(api,q('[data-open-civet]'),()=>ticket,()=>gameId,handy.usesHandy,account,updateCivetMotion);
   const serviceMarks=civetMarkers(api,()=>ticket,()=>gameId,at=>serverClock.inputEstimate(at));
   q('.bottom-left').append(serviceMarks);
   stage.append(civet.panel);
@@ -675,11 +675,11 @@ export function openGame(main, preset, api, back, showResult, notifyRepost, getF
     handyButton.hidden=!ticket || !(data.control || (!state && data.available));
     if (handyButton.hidden && !handy.form.hidden) showHandy(false);
     civet.update(Boolean(data.civet_available && !handyButton.hidden && !data.civet_blind),Boolean(state),
-      data.civet_browser,data.civet_browser_link);
+      data.civet_browser,data.civet_browser_link,data);
     serviceMarks.hidden=!data.civet_markers;
     const civetSample=data.civet_motion?.sample;
     const age=civetSample ? serverClock.frameAge(civetSample.received_ns/1e9,performance.now()) : null;
-    updateCivetMotion(data.control ? data.civet_motion : null,age===null?null:age*1000);
+    if (!civet.localActive) updateCivetMotion(data.control ? data.civet_motion : null,age===null?null:age*1000);
     const falseEdge=q('[data-civet-false]');
     falseEdge.hidden=!data.civet_auto_id;
     falseEdge.onclick=()=>send('civet_false_edge',{civet_candidate:data.civet_auto_id})

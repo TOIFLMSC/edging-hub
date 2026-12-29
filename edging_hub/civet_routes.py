@@ -54,8 +54,11 @@ def civet_router(capture, live, store):
         return snapshot
 
     @routes.get("")
-    async def status():
-        return player_status()
+    async def status(summary: bool = False):
+        snapshot = player_status()
+        if summary:
+            snapshot.update(samples=[], sample=None, age_ms=None)
+        return snapshot
 
     @routes.post("/scan")
     async def scan(action: SensorAction):

@@ -42,6 +42,7 @@ class CivetStream:
         self.baseline_matches = None
         self._baseline = None
         self._initial_samples = []
+        self._echo_ns = self._last_ready_callback = None
         self._last_ready_sample = None
         self._sequence = 0
         self._browser_previous = None
@@ -170,6 +171,7 @@ class CivetStream:
     def _reset_window(self):
         self._initial_samples.clear()
         self._last_ready_sample = None
+        self._echo_ns = self._last_ready_callback = None
         self.baseline_matches = None
 
     def set_baseline(self, pressure_kpa, *, tolerance_kpa):
@@ -202,15 +204,19 @@ class CivetStream:
             self._reset_window()
             self._set_state("waiting", now, force=True)
 
+    def _stale(self, now):
+        if self.state in {"waiting", "streaming"}:
+            self._gap(now, "stale")
+            self._reset_window()
+            self._set_state("stale", now)
+
     def poll(self, now=None):
         if self.state not in {"waiting", "streaming"}:
             return
         now = self.clock() if now is None else now
-        last = self.sample.received_ns if self.sample else self._waiting_since
+        last = self._echo_ns or (self.sample.received_ns if self.sample else self._waiting_since)
         if last is not None and now - last >= STALE_NS:
-            self._gap(now, "stale")
-            self._reset_window()
-            self._set_state("stale", now)
+            self._stale(now)
 
     def _receive(self, token, payload, timing=None):
         if self._token is not token or self.state not in {"waiting", "streaming", "stale"}:
@@ -224,16 +230,32 @@ class CivetStream:
             else:
                 self.other_notifications += 1
             return
+        callback = None
+        if timing is not None and "echo_ns" in timing:
+            echo = timing.pop("echo_ns")
+            callback = timing["callback_ms"]
+            timing["age_bound_ms"] = round((now - echo) / 1e6, 3) if echo else None
+            if self._browser_previous:
+                seq, previous, _ = self._browser_previous
+                if timing["seq"] != seq+1 or not 0 < callback - previous < 500:
+                    self._stale(now)
+            if not echo or not 0 <= now - echo < STALE_NS:
+                self._stale(now)
+                self._browser_previous = (timing["seq"], callback, now)
+                self._publish("browser_backlog", now, browser=timing, pressure_kpa=pressure, echo_ns=echo)
+                return
+            self._echo_ns = echo
         if self.state == "stale":
             self.generation += 1
             self._waiting_since = now
             self._set_state("waiting", now)
         # WinRT may deliver several buffered values at once. Preserve them in the log,
         # but use separated arrivals to establish the cadence of a recovered link.
-        if len(self._initial_samples) < READY_SAMPLES and (
-            self._last_ready_sample is None or now - self._last_ready_sample >= READY_SPACING_NS
-        ):
+        if (len(self._initial_samples) < READY_SAMPLES
+                and (self._last_ready_sample is None or now - self._last_ready_sample >= READY_SPACING_NS)
+                and (callback is None or self._last_ready_callback is None or callback-self._last_ready_callback >= 75)):
             self._last_ready_sample = now
+            self._last_ready_callback = callback
             self._initial_samples.append(pressure)
             if self.state == "waiting" and len(self._initial_samples) == READY_SAMPLES:
                 if self._baseline is not None:

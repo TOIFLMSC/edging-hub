@@ -789,6 +789,8 @@ class LiveGame:
         settings = self.media.model_dump(mode="json", exclude={"sources"}) if self.media else {}
         settings["telegram"] = bool(self.media and any(s.startswith("tg:") for s in self.media.sources))
         civet_link = self.browser_civet_link(ticket)
+        peer = self.browser_civet_peer()
+        uplink = peer.uplink(now, self.civet) if peer and peer.ticket == ticket else None
         handy_status = self.handy_status() if self.owner == ticket else None
         can_reconnect = self.can_reconnect_handy(ticket)
         reconnect = self.handy_reconnect if can_reconnect else None
@@ -816,6 +818,7 @@ class LiveGame:
                     name=self.name, control=self.owner == ticket, available=self.owner is None,
                     civet_available=self.civet is not None,
                     civet_browser=self.civet_browser,
+                    civet_uplink=uplink,
                     civet_browser_link=civet_link[0].binding(civet_link[1]) if civet_link else None,
                     civet_handy_lost=self.civet_handy_lost and self.owner == ticket,
                     civet_refill=self.refill_status() if self.owner == ticket else None,

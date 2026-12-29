@@ -20,6 +20,7 @@ from .civet.browser import BrowserTransport
 from .app import WebFiles, create_app
 from .handy_cloud import CloudHandy
 from .store import Store
+from .telegram import Telegram
 from .web_origin import WebOrigin, public_https_origin
 
 
@@ -121,6 +122,7 @@ def create_account_app(accounts: Accounts, *, installation_key=None, cloud_facto
 
         def profile_factory(account, path):
             return create_app(path, deployment_root=accounts.directory, handy_cloud=cloud_factory(),
+                              telegram=Telegram(path.parent, keep_application=account.owner),
                               handy_keys=installation.for_account(account.id), public_origin=public_origin,
                               civet_transport=(civet_transport or BrowserTransport()) if account.owner else None)
 

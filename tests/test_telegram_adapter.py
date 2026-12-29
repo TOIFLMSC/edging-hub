@@ -696,11 +696,13 @@ def test_qr_refresh_and_confirmation_from_pending_phone(tmp_path, monkeypatch, p
     asyncio.run(verify())
 
 
-def test_first_qr_login_then_reopen_with_saved_app(tmp_path, monkeypatch):
-    tg = Telegram(tmp_path)
+@pytest.mark.parametrize("owner", [False, True])
+def test_first_qr_login_then_reopen_with_saved_app(tmp_path, monkeypatch, owner):
+    tg = Telegram(tmp_path, keep_application=owner)
     client = AsyncMock()
     client.is_connected = Mock(return_value=True)
     client.api_id, client.api_hash = 123, "a"*32
+    client.session.delete = Mock()
     client.get_me.return_value = None
     client.add_event_handler = Mock()
     client.remove_event_handler = Mock()
@@ -717,3 +719,10 @@ def test_first_qr_login_then_reopen_with_saved_app(tmp_path, monkeypatch):
         asyncio.run(tg.close())
         assert browser.get("/api/telegram/status").json()["saved_app"] is True
         assert browser.post("/api/telegram/login/qr", json={}).json()["state"] == "qr"
+        signed_out = browser.post("/api/telegram/logout", json={}).json()
+        assert signed_out.get("saved_app", False) is owner
+        assert tg.config.exists() is owner
+        assert tg._client is None
+        client.session.delete.assert_called_once()
+        if owner:
+            assert browser.post("/api/telegram/login/qr", json={}).json()["state"] == "qr"

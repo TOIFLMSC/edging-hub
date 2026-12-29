@@ -1,6 +1,7 @@
 """Civet transport for a single authorized Web Bluetooth tab."""
 
 import asyncio
+from collections import deque
 from contextlib import suppress
 from hashlib import sha256
 from secrets import token_urlsafe
@@ -14,11 +15,15 @@ from .transport import Device
 BROWSER_SOURCE = "web-bluetooth"
 # Per-link counter, performance.now(), loop lag, WS backlog, visibility flags.
 TIMING = Struct("!IdIHB")
+LOCAL = Struct("!dBBH")  # echoed server clock, observer status, decisions, hold ms
+WAVE_STATES = ("off", "stabilizing", "warmup", "insufficient_samples", "cadence", "step",
+               "flat", "returned", "rejected", "pending", "confirmed")
 
 
 class BrowserHello(BaseModel):
     model_config = ConfigDict(extra="forbid")
     timing: bool = Field(default=False, strict=True)
+    local: bool = Field(default=False, strict=True)
     ticket: str = Field(min_length=1, max_length=100)
     device: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9+/_=-]+$")
 
@@ -35,6 +40,9 @@ class BrowserConnection:
         self.socket = socket
         self.ticket = hello.ticket
         self.timing = hello.timing
+        self.local = hello.local
+        self.clocks = deque(maxlen=512)
+        self.ack = 0
         self.link_id = token_urlsafe(16)
         fingerprint = sha256(("edging-hub-civet-browser:" + hello.device).encode()).hexdigest()
         self.device = Device(fingerprint, "Civet · Bluetooth браузера", fingerprint)
@@ -47,6 +55,14 @@ class BrowserConnection:
 
     def binding(self, gaps):
         return f"{self.link_id}:{gaps}"
+
+    def uplink(self, now, capture):
+        if not self.local or self.closed:
+            return None
+        self.clocks.append(now)
+        observing = bool(capture.run and capture.run.mode == "service" and capture.enabled
+                         and not capture.refill.state and capture.live_phase != "paused")
+        return dict(ack=self.ack, state=capture.stream.state, observe=observing)
 
     async def request(self, kind, **fields):
         if self.closed or self.pending is not None:
@@ -71,16 +87,25 @@ class BrowserConnection:
         raw = message.get("bytes")
         if raw is not None:
             if self.timing:
-                if not 1 <= len(raw) - TIMING.size <= 64:
+                size = TIMING.size + (LOCAL.size if self.local else 0)
+                if not 1 <= len(raw) - size <= 64:
                     return False
                 seq, ms, lag, queued, flags = TIMING.unpack_from(raw)
                 if not seq or not 0 <= ms <= 2**53 or flags >= 6:
                     return False
+                timing = dict(seq=seq, callback_ms=ms, loop_lag_ms=lag, queued_bytes=queued,
+                              hidden=bool(flags & 1), indicator=("hidden", "unavailable", "fresh")[flags >> 1])
+                if self.local:
+                    stamp, code, bits, held = LOCAL.unpack_from(raw, TIMING.size)
+                    if code >= len(WAVE_STATES) or bits > 3 or seq <= self.ack:
+                        return False
+                    self.ack = seq
+                    timing["echo_ns"] = round(stamp * 1e9) if stamp in self.clocks else 0
+                    if code:
+                        timing["wave"] = dict(status=WAVE_STATES[code], v2=bool(bits & 1),
+                                              v21=bool(bits & 2), held_ms=held)
                 if self.listener is not None:
-                    self.listener(raw[TIMING.size:], dict(
-                        seq=seq, callback_ms=ms, loop_lag_ms=lag, queued_bytes=queued,
-                        hidden=bool(flags & 1), indicator=("hidden", "unavailable", "fresh")[flags >> 1],
-                    ))
+                    self.listener(raw[size:], timing)
                 return True
             if not 1 <= len(raw) <= 64:
                 return False
@@ -162,6 +187,8 @@ class BrowserTransport:
             if not 1 <= len(text) <= 512:
                 return
             hello = BrowserHello.model_validate_json(text)
+            if hello.local and not hello.timing:
+                return
             if self.peer is not None or not allowed(hello.ticket):
                 return
             candidate = BrowserConnection(ws, hello)

@@ -7,13 +7,14 @@ const states={disconnected:'Не подключён',scanning:'Поиск…',co
 // This timeout covers panel status responses, not the live sensor or Handy safety deadline.
 const panelStatusTimeout=1000;
 
-export function civetPanel(api, button, getTicket, getGame, usesHandy, account) {
+export function civetPanel(api, button, getTicket, getGame, usesHandy, account,updateMotion) {
   const panel=el('section',undefined,'glass civet-panel');
   panel.id='game-civet';
   panel.hidden=true;
   panel.setAttribute('aria-label','Civet');
   panel.innerHTML=`
-    <div class="civet-readout"><span data-civet-status role="status"></span><span data-civet-pressure></span></div>
+    <div class="civet-readout"><div><span data-ble-label hidden>Bluetooth · </span><span data-civet-status role="status"></span></div>
+      <span data-civet-network hidden></span><span data-civet-pressure></span></div>
     <canvas width="280" height="78" aria-label="График давления Civet" hidden></canvas>
     <div class="civet-actions">
       <button type="button" data-scan>Найти Civet</button>
@@ -38,7 +39,9 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account) 
   let activeGame=false, busy=false, timer, expiry, epoch=0, available=false, current=null, observedAt=0;
   let statusLatency=0;
   let selectedId='', browserMode=false;
-  const bluetooth=civetBluetooth(account,getTicket);
+  const network=q('[data-civet-network]'), bleLabel=q('[data-ble-label]');
+  let frame=null,drawn=null;
+  const bluetooth=civetBluetooth(account,getTicket,localReading);
   const use=q('[data-civet-use]');
   const calibration=civetCalibration(api,getTicket,getGame,usesHandy);
   calibration.settings.firstElementChild.after(q('[data-civet-mode-label]'));
@@ -80,9 +83,46 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account) 
   }
 
   function staleReading(data) {
+    if (bluetooth.local?.active) {localReading();return;}
     text(status,(data?.source==='simulator'?'Симулятор · ':'')+states.stale);
     text(pressure,sampleLabel(data));
     graph.classList.add('stale');
+  }
+
+  function localReading(){
+    const local=bluetooth.local;
+    network.hidden=bleLabel.hidden=!local?.active;
+    if (!local?.active) {
+      if (drawn) {
+        graph.hidden=true;
+        text(status,states.disconnected);
+        text(pressure,'');
+        updateMotion(null);
+      }
+      drawn=null;
+      return;
+    }
+    clearTimeout(expiry);
+    const sample=local.sample, fresh=local.status==='streaming';
+    const age=sample?Math.max(0,performance.now()-sample.at):Infinity;
+    const show=frame?.control && frame.civet_motion && !frame.civet_blind && !frame.civet_refill;
+    updateMotion(show?{epoch:local,sample:fresh?sample:null,age_ms:age,scale:frame.civet_motion.scale}:null,age);
+    if (panel.hidden || frame?.civet_blind) return;
+    scan.hidden=local.status!=='stale';
+    if (!scan.hidden) {
+      text(scan,'Переподключить');
+      scan.setAttribute('aria-label','Переподключить Civet');
+    }
+    text(status,states[local.status]);
+    text(network,'Сервер · '+local.network);
+    text(pressure,sample?sample.pressure_kpa.toLocaleString('ru',{minimumFractionDigits:2,maximumFractionDigits:2})
+      +' кПа · '+Math.floor(age)+' мс назад':'');
+    graph.classList.toggle('stale',!fresh);
+    if (sample!==drawn || graph.hidden) {
+      drawn=sample;
+      if (sample) renderGraph(local.samples);
+      else graph.hidden=true;
+    }
   }
 
   function render(data,{received=true,requestedAt=performance.now()}={}) {
@@ -98,12 +138,15 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account) 
       statusLatency=now-requestedAt;
     }
     clearTimeout(expiry);
-    const connected=['waiting','streaming','stale'].includes(data.state);
+    const local=bluetooth.local?.active;
+    const connected=local || ['waiting','streaming','stale'].includes(data.state);
     const timeUntilStatusExpires=panelStatusTimeout-(performance.now()-observedAt);
     const timely=connected && data.state!=='stale' && data.sample && timeUntilStatusExpires>0;
     const fresh=timely && data.state==='streaming' && data.sample.quality==='fresh';
-    text(status,(data.source==='simulator'?'Симулятор · ':'')+states[data.state]);
-    text(pressure,timely?(fresh?'':'Диагностический отсчёт: ')+sampleLabel(data):'');
+    if (!local) {
+      text(status,(data.source==='simulator'?'Симулятор · ':'')+states[data.state]);
+      text(pressure,timely?(fresh?'':'Диагностический отсчёт: ')+sampleLabel(data):'');
+    }
     text(q('[data-civet-recording-status]'),data.recording_error ?? (data.recording?'Идёт запись':''));
     recording.checked=data.recording_enabled;
     service.disabled=activeGame || !connected || !recording.checked;
@@ -115,13 +158,14 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account) 
     q('[data-civet-mode-label]').hidden=service.checked;
     q('[data-wave-info]').hidden=activeGame || !service.checked;
     calibration.update(connected,activeGame,service.checked);
-    const reconnecting=browserMode && data.state==='stale';
+    const reconnecting=browserMode && (local?bluetooth.local.status==='stale':data.state==='stale');
     scan.hidden=connected && !reconnecting;
     text(scan,reconnecting ? 'Переподключить' : browserMode ? 'Подключить Civet по Bluetooth' : 'Найти Civet');
     if (reconnecting) scan.setAttribute('aria-label','Переподключить Civet');
     else scan.removeAttribute('aria-label');
     select.hidden=connect.hidden=browserMode || connected || select.options.length<2;
     disconnect.hidden=!connected && !(browserMode && bluetooth.expectedLink);
+    if (local) {localReading();return;}
     if (fresh) renderGraph(data.samples);
     else if (!connected) renderGraph([]);
     graph.classList.toggle('stale',!fresh);
@@ -133,7 +177,7 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account) 
     try {
       if (!busy) {
         const requestedAt=performance.now();
-        const data=await api('civet');
+        const data=await api(bluetooth.local?.active?'civet?summary=true':'civet');
         if (revision===epoch && !busy) render(data,{requestedAt});
       }
     } catch (err) {
@@ -142,7 +186,7 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account) 
         text(error,err.message);
       }
     } finally {
-      if (revision===epoch && !panel.hidden) timer=setTimeout(()=>refresh(revision),300);
+      if (revision===epoch && !panel.hidden) timer=setTimeout(()=>refresh(revision),bluetooth.local?.active?900:300);
     }
   }
   function show(open) {
@@ -171,7 +215,7 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account) 
   const auth=()=>({ticket:getTicket()});
   scan.onclick=()=>act(async()=>{
     if (browserMode) {
-      await bluetooth.connect({reuse:current?.state==='stale'});
+      await bluetooth.connect({reuse:bluetooth.local?.status==='stale' || current?.state==='stale'});
       render(await api('civet'));
       return;
     }
@@ -205,18 +249,22 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account) 
   button.onclick=()=>show(panel.hidden);
   return {
     panel,
+    get localActive(){return Boolean(bluetooth.local?.active);},
     show,
     startOptions:()=>({civet_mode:available && service.checked ? 'service' : 'battle',
       civet_blind:blind.checked,civet_use:available && !service.checked?use.value:'record',
       ...(browserMode && bluetooth.expectedLink ? {civet_browser_link:bluetooth.expectedLink} : {})}),
     reconnect:()=>browserMode ? bluetooth.connect({reuse:true}) : api('civet/refill/reconnect','POST',auth()),
     close:()=>bluetooth.close(),
-    update(visible, playing, browser=false, binding=null) {
+    update(visible, playing, browser=false, binding=null, data=null) {
+      frame=data;
+      if (data && bluetooth.local) bluetooth.local.update(data);
       browserMode=browser;
       bluetooth.updateBinding(binding);
       available=visible;
       button.hidden=!visible;
       if (!visible && !panel.hidden) show(false);
+      localReading();
       if (playing!==activeGame) {
         activeGame=playing;
         if (playing && !panel.hidden) show(false);

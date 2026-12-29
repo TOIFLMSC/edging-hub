@@ -1,3 +1,5 @@
+import {civetLocal} from './civet-local.js';
+
 const service='0000180c-0000-1000-8000-00805f9b34fb';
 const command='0000150a-0000-1000-8000-00805f9b34fb';
 const pressure='0000150b-0000-1000-8000-00805f9b34fb';
@@ -14,12 +16,14 @@ async function readBattery(gatt) {
   return null;
 }
 
-export function civetBluetooth(account,getTicket) {
+export function civetBluetooth(account,getTicket,changed) {
   let selected=null, link=null, expectedLink=null, generation=0;
 
   function disconnect(current,message) {
     if (!current || link!==current) return;
     link=null;
+    current.local.close();
+    changed();
     clearTimeout(current.timeout);
     clearInterval(current.heartbeat);
     current.device.removeEventListener('gattserverdisconnected',current.onDrop);
@@ -30,6 +34,7 @@ export function civetBluetooth(account,getTicket) {
   }
 
   return {
+    get local(){return link?.local;},
     get expectedLink() {return expectedLink;},
     updateBinding(value) {
       if (value && expectedLink && value.split(':')[0]===expectedLink.split(':')[0]) expectedLink=value;
@@ -54,7 +59,7 @@ export function civetBluetooth(account,getTicket) {
       const url=scheme+'//'+location.host+'/api/civet/ws';
       const ws=account ? new WebSocket(url,'edging-hub.'+account.username) : new WebSocket(url);
       await new Promise((resolve,reject)=>{
-        const current={socket:ws,device,reject};
+        const current={socket:ws,device,reject,local:civetLocal(ws,changed)};
         link=current;
         current.timeout=setTimeout(()=>disconnect(current,'Civet не подтвердил подключение'),18000);
         const live=()=>link===current && ws.readyState===WebSocket.OPEN;
@@ -63,7 +68,7 @@ export function civetBluetooth(account,getTicket) {
         device.addEventListener('gattserverdisconnected',dropped);
         ws.onclose=dropped;
         ws.onerror=dropped;
-        ws.onopen=()=>ws.send(JSON.stringify({ticket,device:device.id,timing:true}));
+        ws.onopen=()=>ws.send(JSON.stringify({ticket,device:device.id,timing:true,local:true}));
 
         async function openGatt() {
           const gatt=await device.gatt.connect();
@@ -78,37 +83,22 @@ export function civetBluetooth(account,getTicket) {
           const notifications=await civet.getCharacteristic(pressure);
           if (!live()) return null;
           current.pressure=notifications;
-          // Only a diagnostic clock. The server still owns freshness and safety.
+          // BLE callback timing drives the local display and observation only.
           const indicator=document.querySelector('[data-civet-motion]');
-          let sequence=0, tick=performance.now(), lag=0;
+          let tick=performance.now(), lag=0;
           current.heartbeat=setInterval(()=>{
             const now=performance.now();
             lag=Math.max(lag,now-tick-100);
             tick=now;
+            changed();
           },100);
           current.onPressure=event=>{
             const now=performance.now();
             if (!live()) return;
-            const queued=ws.bufferedAmount;
-            // Same maximum of seven buffered 17-byte D0 packets, now with headers.
-            if (queued>7*(17+19)) {
-              disconnect(current,'Поток Civet задерживается');
-              return;
-            }
-            const value=event.target.value;
-            // Network byte order, paired with TIMING in civet/browser.py.
-            const bytes=new Uint8Array(19+value.byteLength);
-            const header=new DataView(bytes.buffer);
-            header.setUint32(0,++sequence);
-            header.setFloat64(4,now);
-            header.setUint32(12,Math.min(0xffffffff,Math.max(lag,now-tick-100)));
-            lag=0;
-            header.setUint16(16,queued);
             const visible=indicator && !indicator.hidden;
-            header.setUint8(18,(document.hidden?1:0) |
+            current.local.push(event.target.value,now,Math.max(lag,now-tick-100),(document.hidden?1:0) |
               (visible ? (indicator.classList.contains('fresh') ? 4 : 2) : 0));
-            bytes.set(new Uint8Array(value.buffer,value.byteOffset,value.byteLength),19);
-            ws.send(bytes);
+            lag=0;
           };
           notifications.addEventListener('characteristicvaluechanged',current.onPressure);
           await notifications.startNotifications();
@@ -130,6 +120,7 @@ export function civetBluetooth(account,getTicket) {
                 reply.battery=await openGatt();
               } else {
                 const value=Uint8Array.from(frame.data);
+                if (value[0]===0x66) current.local.clear();
                 if (current.writer.properties.writeWithoutResponse)
                   await current.writer.writeValueWithoutResponse(value);
                 else await current.writer.writeValueWithResponse(value);
