@@ -3,3 +3,10 @@ class TelegramError(RuntimeError):
         super().__init__(detail)
         self.status = status
         self.retry_after = retry_after
+
+
+class SourceUnavailable(TelegramError):
+    """The peer is unavailable, independently of the account or the requested attachment."""
+
+    def __init__(self, status=403):
+        super().__init__("Источник Telegram недоступен.", status)

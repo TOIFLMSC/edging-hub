@@ -29,6 +29,7 @@ class MediaQueue:
         self.cursor = {}
         self.offer = None
         self.previous = store.last_shown(account)
+        self.resume_at = 0
         self.plan_key = plan_key
         self.file_limit = store.settings().media_file_limit_mib * MIB if file_limit is None else file_limit
         self.durations = {}
@@ -44,7 +45,7 @@ class MediaQueue:
             self.round.extend(saved['round'])
             self.albums.extend(tuple(album) for album in saved['albums'])
             self.durations.update(saved.get('durations', {}))
-            self.previous = None
+            self.previous = saved.get("previous")
 
     def save(self):
         self.store.media_plan(self.plan_key, self.snapshot())
@@ -56,7 +57,8 @@ class MediaQueue:
         return dict(account=self.account,
                     batch=[(peer, asdict(item)) for peer, item in batch],
                     durations={key: self.durations[key] for key in keys & self.durations.keys()},
-                    cursor=self.cursor, round=list(self.round), albums=self.albums if albums is None else albums)
+                    cursor=self.cursor, round=list(self.round), previous=self.previous,
+                    albums=self.albums if albums is None else albums)
 
     def positions(self):
         return len({(peer, item.group is not None, item.group if item.group is not None else item.id)
@@ -65,19 +67,13 @@ class MediaQueue:
     async def populate(self, limit):
         if self.positions() >= limit or self.scan_at > monotonic():
             return False
-        if self.previous:
-            peer, album, last = self.previous
-            if album is not None and peer in self.peers:
-                try:
-                    await self._resume_album(peer, album, last)
-                except TelegramError as exc:
-                    self.scan_at = monotonic() + (exc.retry_after or 5)
-                    self.plan_error = str(exc)
-                    return False
-                self.albums.append((peer, album))
-                if self.batch:
-                    self.cursor[peer] = self.batch[-1][1].id
-            self.previous = None
+        if self.previous and self.resume_at <= monotonic():
+            try:
+                await self._resume_previous()
+            except TelegramError as exc:
+                self.scan_at = monotonic() + (exc.retry_after or 5)
+                self.plan_error = str(exc)
+                return False
         if not self.round:
             if not self.peers:
                 return False
@@ -86,9 +82,11 @@ class MediaQueue:
             self.scanned_posts = 0
         peer = self.round[0]
         try:
-            posts = await self._batch(peer, limit - self.positions())
-            self.scanned_posts += posts
-            self.plan_error = None
+            if not self.previous or self.previous[0] != peer:
+                posts = await self._batch(peer, limit - self.positions())
+                self.scanned_posts += posts
+                if not self.previous:
+                    self.plan_error = None
         except TelegramError as exc:
             self.plan_error = str(exc)
             if exc.retry_after:
@@ -107,8 +105,11 @@ class MediaQueue:
         for offset in range(len(self.peers)):
             index = (self.probe_index + offset) % len(self.peers)
             peer = self.peers[index]
-            if peer not in represented:
-                break
+            if peer in represented:
+                continue
+            if self.previous and self.previous[0] == peer and self.resume_at > monotonic():
+                continue
+            break
         else:
             return False
         candidate = self.replaceable_tail(blocked)
@@ -117,7 +118,13 @@ class MediaQueue:
         self.probe_index = index + 1
         self.probe_at = monotonic() + 1
         try:
-            posts = await self._batch(peer, 1)
+            posts = 0
+            if self.previous and self.previous[0] == peer:
+                posts = await self._resume_previous()
+                if self.previous:
+                    return False
+            if not posts:
+                posts = await self._batch(peer, 1)
         except TelegramError as exc:
             self.plan_error = str(exc)
             if exc.retry_after:
@@ -174,6 +181,24 @@ class MediaQueue:
             return False
         return item.kind != 'video' or needs_video_probe(item) or item.duration <= self.settings.video_limit
 
+    async def _resume_previous(self):
+        peer, group, last = self.previous
+        if group is None or peer not in self.peers:
+            self.previous = None
+            return False
+        try:
+            resumed = await self._resume_album(peer, group, last)
+        except TelegramError as exc:
+            if exc.status not in (403, 404):
+                raise
+            # Preserve the interrupted album while other sources advance.
+            self.resume_at = monotonic() + 30
+            self.plan_error = str(exc)
+            return False
+        self.previous = None
+        self.albums.append((peer, group))
+        return resumed
+
     async def _resume_album(self, peer, group, last):
         messages = self.telegram.messages(peer, last, expected_account=self.account)
         tail = []
@@ -184,6 +209,9 @@ class MediaQueue:
                 if self.eligible(peer, item):
                     tail.append((peer, item))
         self.batch.extend((owner, item) for owner, item in tail if item.size <= self.file_limit)
+        if tail:
+            self.cursor[peer] = tail[-1][1].id
+        return bool(tail)
 
     async def _batch(self, peer, remaining=3):
         boundary = await self.telegram.boundary(peer, expected_account=self.account)

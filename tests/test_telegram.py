@@ -402,3 +402,145 @@ def test_hidden_album_skip_and_replay_after_eviction(tmp_path):
             client.post("/api/live/" + game + "/finish", json={})
             journal = store.result(game)["journal"]
             assert sum(entry["kind"] == "media_shown" for entry in journal) == 3
+
+
+def test_inaccessible_previous_album_is_deferred_without_losing_its_tail(tmp_path, monkeypatch):
+    class LostSource(FakeTelegram):
+        lost = True
+
+        async def messages(self, peer, after, *, expected_account):
+            if self.lost and peer == PEER:
+                yield photo(13, 700)
+                raise TelegramError("Доступ к источнику потерян", 403)
+            async for item in super().messages(peer, after, expected_account=expected_account):
+                yield item
+
+    async def verify():
+        clock = [100.]
+        monkeypatch.setattr("edging_hub.media_queue.monotonic", lambda: clock[0])
+        tg, store = LostSource(), Store(tmp_path / "queue.db")
+        tg.data[CHAT] = [photo(1)]
+        store.confirm_shown(ACCOUNT, PEER, photo(12, 700), "first", 1)
+        queue = MediaQueue(tg, store, ACCOUNT, settings(PEER, CHAT), plan_key="resume")
+        queue.round.extend([PEER, CHAT])
+        for _ in range(3):
+            await queue.populate(36)
+        assert list(queue.batch) == [(CHAT, photo(1))]
+        assert queue.cursor == {CHAT: 1}
+        assert store.pending_reads() == [(ACCOUNT, PEER, 0, 12)]
+        assert not tg.calls
+        tg.lost = False
+        clock[0] += 60
+        queue = MediaQueue(tg, Store(store.path), ACCOUNT, settings(PEER, CHAT), plan_key="resume")
+        for _ in range(3):
+            await queue.populate(36)
+            clock[0] += 6
+        assert [item.id for peer, item in queue.batch if peer == PEER] == [13, 14, 15, 16, 17]
+        assert [item.id for peer, item in queue.batch if peer == CHAT] == [1]
+        assert queue.albums == [(PEER, 700)]
+        assert queue.cursor == {CHAT: 1, PEER: 17}
+
+    asyncio.run(verify())
+
+
+def test_private_source_does_not_acknowledge_its_read_or_block_the_next(tmp_path):
+    class LostSource(FakeTelegram):
+        async def mark_read(self, peer, message, **kwargs):
+            if peer == PEER:
+                raise TelegramError("Доступ к источнику потерян", 403)
+            await super().mark_read(peer, message, **kwargs)
+
+    async def verify():
+        tg, store = LostSource(), Store(tmp_path / "queue.db")
+        store.confirm_shown(ACCOUNT, PEER, photo(12, 700), "first", 1)
+        store.confirm_shown(ACCOUNT, CHAT, photo(1), "first", 2)
+        await ReadDelivery(store, tg).flush()
+        assert store.pending_reads() == [(ACCOUNT, PEER, 0, 12)]
+        assert tg.calls == [("read", CHAT, 1)]
+
+    asyncio.run(verify())
+
+
+def test_ready_denial_releases_offer_without_acknowledging_access_lost_media(tmp_path, monkeypatch):
+    clock = [100.]
+    monkeypatch.setattr("edging_hub.media_queue.monotonic", lambda: clock[0])
+    downloaded = Event()
+
+    class LostSource(FakeTelegram):
+        lost = False
+
+        async def download(self, peer, *args, **kwargs):
+            await super().download(peer, *args, **kwargs)
+            if peer == CHAT:
+                downloaded.set()
+
+        async def attachment(self, peer, message, **kwargs):
+            if self.lost and peer == PEER:
+                raise TelegramError("Доступ к источнику потерян", 403)
+            return await super().attachment(peer, message, **kwargs)
+
+    tg = LostSource()
+    tg.data[PEER] = [photo(12, 700), photo(13, 700)]
+    url = "http://127.0.0.1:8764"
+    with TestClient(create_app(tmp_path / "hub.db", telegram=tg), base_url=url) as client:
+        preset = client.get("/api/defaults").json()
+        preset["media"]["sources"] = settings(PEER, CHAT).sources
+        key = client.post("/api/presets", json=preset).json()["id"]
+        with client.websocket_connect("ws://127.0.0.1:8764/api/live/ws", headers={"origin": url}) as ws:
+            ticket = ws.receive_json()["ticket"]
+            game = client.post("/api/live", json=dict(ticket=ticket, preset=key, action="play",
+                                                       command_id="play")).json()["id"]
+            headers = {"X-Session": game, "X-Controller": ticket}
+
+            def post(action):
+                return client.post("/api/telegram/" + action, json={}, headers=headers)
+
+            first = post("next")
+            assert first.status_code == 200
+            headers["X-Offer"] = first.headers["x-offer"]
+            tg.lost = True
+            assert post("ready").status_code == 403
+            assert post("shown").status_code == 409
+            store = Store(tmp_path / "hub.db")
+            assert not store.pending_reads() and not store.already_shown(ACCOUNT, PEER, 12)
+            assert not any(call[0] == "read" for call in tg.calls)
+            assert post("next").status_code == 202  # No new offer from the same blocked album.
+            tg.data[CHAT] = [photo(1)]
+            clock[0] += 6  # Advance past the idle scan delay without polling the endpoint.
+            assert downloaded.wait(timeout=10)
+            other = post("next")
+            assert other.status_code == 200
+            headers["X-Offer"] = other.headers["x-offer"]
+            assert post("ready").status_code == 204
+            assert not any(call[0] == "read" for call in tg.calls)
+
+
+def test_previous_album_can_recover_through_a_full_blocked_plan(tmp_path, monkeypatch):
+    class LostSource(FakeTelegram):
+        async def messages(self, peer, after, *, expected_account):
+            if peer == PEER and clock[0] < 130:
+                raise TelegramError("Доступ к источнику потерян", 403)
+            async for item in super().messages(peer, after, expected_account=expected_account):
+                yield item
+
+    async def verify():
+        tg, store = LostSource(), Store(tmp_path / "queue.db")
+        tg.data[CHAT] = [photo(i) for i in range(1, 37)]
+        store.confirm_shown(ACCOUNT, PEER, photo(12, 700), "first", 1)
+        queue = MediaQueue(tg, store, ACCOUNT, settings(PEER, CHAT), plan_key="resume")
+        while await queue.populate(36):
+            pass
+        assert queue.positions() == 36 and queue.cursor == {CHAT: 36}
+        assert not await queue.probe_unplanned([CHAT], 36, 40)
+        clock[0] = 131
+        assert await queue.probe_unplanned([CHAT], 36, 40)
+        assert queue.positions() == 36
+        assert queue.cursor == {PEER: 16, CHAT: 35}
+        assert [item.id for peer, item in queue.batch if peer == PEER] == [13, 14, 15, 16]
+        assert queue.albums == [(PEER, 700)]
+        assert not queue.previous
+        assert store.media_plan(queue.plan_key)["cursor"] == queue.cursor
+
+    clock = [100.]
+    monkeypatch.setattr("edging_hub.media_queue.monotonic", lambda: clock[0])
+    asyncio.run(verify())

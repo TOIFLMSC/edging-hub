@@ -12,6 +12,7 @@ from .cache import MIB, NoDiskSpace
 from .gif import cycle_seconds
 from .media_queue import MediaQueue, needs_video_probe
 from .telegram import Media, TelegramError
+from .telegram_errors import SourceUnavailable
 from .video import video_duration
 
 
@@ -266,6 +267,8 @@ class Prefetch:
             try:
                 await self.telegram.download(peer, item.id, stream, expected_account=queue.account, expected_item=item)
             except TelegramError as exc:
+                if isinstance(exc, SourceUnavailable):
+                    raise
                 if exc.status in {404, 409} and self.queue is queue:
                     newest = await self.telegram.attachment(peer, item.id, expected_account=queue.account)
                     if self.queue is queue and newest != item and (peer, item) in queue.batch:

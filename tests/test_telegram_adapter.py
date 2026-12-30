@@ -726,3 +726,144 @@ def test_first_qr_login_then_reopen_with_saved_app(tmp_path, monkeypatch, owner)
         client.session.delete.assert_called_once()
         if owner:
             assert browser.post("/api/telegram/login/qr", json={}).json()["state"] == "qr"
+
+
+def test_forbidden_dialogs_are_absent_from_pages_folders_and_catalog(tmp_path):
+    class Client(TelegramClient):
+        def is_connected(self):
+            return True
+
+        async def __call__(self, request):
+            if isinstance(request, functions.messages.GetDialogFiltersRequest):
+                empty, me = types.InputPeerEmpty(), types.InputPeerSelf()
+                rule = types.DialogFilter(2, types.TextWithEntities("Sources", []), [empty, me],
+                                          [empty, types.InputPeerChannel(1, 42)], [empty], broadcasts=True)
+                return types.messages.DialogFilters([rule])
+            assert isinstance(request, functions.messages.GetDialogsRequest)
+            assert request.folder_id is None
+            chats = [types.ChannelForbidden(1, 42, "Unavailable", broadcast=True),
+                     types.ChatForbidden(2, "Unavailable"),
+                     types.Channel(3, "Public", types.ChatPhotoEmpty(), None, broadcast=True, access_hash=42)]
+            users = [types.User(i, access_hash=i, first_name=str(i)) for i in range(14, 46)]
+            entities = [chats[1], chats[2], *users[:29], chats[0], *users[29:]]
+            dialogs = [types.Dialog(utils.get_peer(e), i, 0, 0, 0, 0, 0, 0, types.PeerNotifySettings(),
+                                    folder_id=1 if e in chats else None)
+                       for i, e in enumerate(entities, 1)]
+            return types.messages.Dialogs(dialogs, [], chats, users)
+
+    async def run():
+        tg = connected(tmp_path, Client(MemorySession(), 123, "1" * 32))
+        first = await tg.source_page("14", folders=True)
+        assert first["next"] and first == await tg.source_page("14", folders=True)
+        last = await tg.source_page("14", first["next"], folders=True)
+        assert last["next"] is None
+        items = first["items"] + last["items"]
+        assert [item["id"] for item in items] == ["-1000000000003", *map(str, range(14, 46))]
+        assert items[0]["folders"] == ["archive", "2"]
+        assert items[1]["folders"] == ["2"]
+        assert tg.catalog()["items"] == items
+        await tg.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure,status", [
+    ("private", 403), ("invalid", 403), ("forbidden", 403), ("missing", 404),
+    ("unresolved", 404), ("empty", 404), ("flood", 429), ("revoked", 409), ("cancelled", None),
+])
+def test_source_access_errors_stay_distinct_from_account_failure(tmp_path, failure, status):
+    client = AsyncMock()
+    client.is_connected = Mock(return_value=True)
+    client.get_input_entity.return_value = types.InputPeerChannel(1, 42)
+    entity = types.Channel(1, "Public", types.ChatPhotoEmpty(), None, broadcast=True)
+    client.return_value = peer_dialog(entity)
+    if failure == "forbidden":
+        client.return_value = peer_dialog(types.ChannelForbidden(1, 42, "Unavailable", broadcast=True))
+    if failure == "missing":
+        client.return_value.chats = []
+    if failure == "unresolved":
+        client.get_input_entity.side_effect = ValueError("No input entity")
+    if failure == "empty":
+        client.get_input_entity.return_value = types.InputPeerEmpty()
+    if failure in ("private", "invalid", "flood", "revoked", "cancelled"):
+        client.side_effect = {"private": errors.ChannelPrivateError(None), "invalid": errors.ChannelInvalidError(None),
+                              "flood": errors.FloodWaitError(None, capture=30),
+                              "revoked": errors.AuthKeyUnregisteredError(None),
+                              "cancelled": asyncio.CancelledError()}[failure]
+
+    async def run():
+        tg = connected(tmp_path, client)
+        peer = str(utils.get_peer_id(entity))
+        with pytest.raises(TelegramError if status else asyncio.CancelledError) as caught:
+            await tg.boundary(peer, expected_account="14")
+        if status:
+            assert caught.value.status == status
+        if failure == "flood":
+            assert caught.value.retry_after == 30
+        assert tg.linked_account() == (None if failure == "revoked" else "14")
+        if status in (403, 404):
+            client.get_input_entity.side_effect = client.side_effect = None
+            client.get_input_entity.return_value = types.InputPeerChannel(1, 42)
+            client.return_value = peer_dialog(entity)
+            assert await tg.boundary(peer, expected_account="14") == 55
+
+    asyncio.run(run())
+
+
+def test_optional_dialog_fields_and_self_input_peer(tmp_path):
+    class Client:
+        def is_connected(self):
+            return True
+
+        async def iter_dialogs(self, **kwargs):
+            yield SimpleNamespace(entity=types.User(14, is_self=True), id=14, is_user=True, is_group=False,
+                                  dialog=SimpleNamespace())
+
+        async def disconnect(self):
+            pass
+
+        async def get_input_entity(self, peer):
+            return types.InputPeerSelf()
+
+        async def __call__(self, request):
+            if isinstance(request, functions.messages.GetDialogFiltersRequest):
+                return types.messages.DialogFilters([])
+            assert isinstance(request.peers[0].peer, types.InputPeerSelf)
+            return peer_dialog(types.User(14, is_self=True))
+
+    async def run():
+        tg = connected(tmp_path, Client())
+        page = await tg.source_page("14", folders=True)
+        assert page["items"] == [dict(id="14", title="14", kind="user", avatar=None, can_post=False, folders=[])]
+        assert await tg.boundary("14", expected_account="14") == 55
+        await tg.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("method", ["attachment", "messages"])
+def test_channel_access_lost_after_dialog_validation(tmp_path, method):
+    client = AsyncMock(return_value=peer_dialog(types.Channel(1, "Public", types.ChatPhotoEmpty(), None)))
+    client.is_connected = Mock(return_value=True)
+    client.get_input_entity.return_value = types.InputPeerChannel(1, 42)
+    client.get_messages.side_effect = errors.ChannelPrivateError(None)
+
+    async def history(*args, **kwargs):
+        yield message(1, document("image/gif"))
+        raise errors.ChannelPrivateError(None)
+
+    async def run():
+        client.iter_messages = history
+        tg = connected(tmp_path, client)
+        peer = "-1000000000001"
+        with pytest.raises(TelegramError) as caught:
+            if method == "attachment":
+                await tg.attachment(peer, 1, expected_account="14")
+            else:
+                stream = tg.messages(peer, 0, expected_account="14")
+                assert (await anext(stream)).id == 1
+                await anext(stream)
+        assert caught.value.status == 403
+        assert tg.linked_account() == "14"
+
+    asyncio.run(run())
