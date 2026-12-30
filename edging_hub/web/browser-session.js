@@ -10,7 +10,7 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice,lea
   let worker,boot,serial=0,scope,handy,active=false,disposed=false,failed=false;
   let interval,flushing=false,pending=null,sequence=0,closing=false,abandon=false;
   let lastAck,finished,resolveFinish,problem='',sensor=false;
-  let retiring=false,shutdownTimer,retryAt=0;
+  let retiring=false,shutdownTimer,retryAt=0,preparingLab=false;
   const waiting=new Map(),chunks=[];
   const post=data=>worker?.postMessage(data);
   function request(type,data={}){
@@ -149,6 +149,8 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice,lea
   async function start(body){
     if(active || disposed)throw Error('Сессия уже запущена');
     lab?.authorize(body);
+    // game.js must still deliver the server clock to Civet until the BLE handoff.
+    preparingLab=Boolean(lab);
     active=true;
     sequence=retryAt=0;
     abandon=closing=failed=false;
@@ -165,6 +167,7 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice,lea
       if(disposed || retiring)throw Error('Запуск отменён');
       if(lab && !spec.diagnostic)throw Error('Режим недоступен');
       scope={game:spec.game,access:spec.access};
+      preparingLab=false;
       sensor=Boolean(spec.sensor);
       lastAck=at;
       await request('reserve',{spec,...deadline(spec.lease,at,wall),tokenEnd:at+spec.token_seconds*1000-30000});
@@ -250,7 +253,7 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice,lea
     return remote(path,method,data,...args);
   }
   lab?.onLoss(()=>{if(active && !disposed && !retiring)void retire('Диагностика остановлена');});
-  return {get active(){return active;},api,warm,start,pulse,diagnostic:lab?.metric,
+  return {get active(){return active && !preparingLab;},api,warm,start,pulse,diagnostic:lab?.metric,
     revoked(){return retire('Доступ к аккаунту отозван. Последние данные могли не сохраниться.');},
     finish(){
       closing=true;
