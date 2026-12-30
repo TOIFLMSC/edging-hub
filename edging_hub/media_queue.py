@@ -10,6 +10,8 @@ import sqlite3
 
 from .cache import MIB, MediaCache
 from .telegram import Media, TelegramError
+from .telegram_diagnostics import DiagnosticTelegram
+from .telegram_rpc import background_rpc
 
 
 def needs_video_probe(item):
@@ -37,6 +39,7 @@ class MediaQueue:
         self.warning = self.plan_error = None
         self.scan_at = self.scanned_posts = 0
         self.probe_at = self.probe_index = 0
+        self.loop_pending = False
         saved = store.media_plan(plan_key)
         if saved:
             self.batch.extend((peer, Media(**item)) for peer, item in saved['batch']
@@ -65,6 +68,12 @@ class MediaQueue:
                     for peer, item in self.batch})
 
     async def populate(self, limit):
+        if self.loop_pending:
+            if self.batch:
+                return False
+            self.loop_pending = False
+            self.cursor.clear()
+            self.scan_at = 0
         if self.positions() >= limit or self.scan_at > monotonic():
             return False
         if self.previous and self.resume_at <= monotonic():
@@ -170,14 +179,26 @@ class MediaQueue:
         boundary = await self.telegram.boundary(peer, expected_account=self.account, item=item)
         return item.id > boundary and not self.already_shown(peer, item)
 
+    async def check_attachment(self, peer, item, *, replay=False):
+        check = getattr(self.telegram, "check_attachment", None)
+        if check is not None:
+            unread, latest = await check(peer, item, expected_account=self.account, replay=replay)
+            if not replay and self.already_shown(peer, item):
+                return False, None
+            return unread, latest
+        if not replay and not await self.unread(peer, item):
+            return False, None
+        return True, await self.telegram.attachment(peer, item.id, expected_account=self.account)
+
     def already_shown(self, peer, item):
         return self.store.already_shown(self.account, peer, item.id, origin=item.origin)
 
-    def eligible(self, peer, item):
+    def eligible(self, peer, item, *, warn=True):
         if item.kind not in self.settings.formats or self.already_shown(peer, item):
             return False
         if item.size > self.file_limit:
-            self.warning = 'Файл превышает лимит размера вложения'
+            if warn:
+                self.warning = 'Файл превышает лимит размера вложения'
             return False
         return item.kind != 'video' or needs_video_probe(item) or item.duration <= self.settings.video_limit
 
@@ -214,9 +235,32 @@ class MediaQueue:
         return bool(tail)
 
     async def _batch(self, peer, remaining=3):
+        scan = getattr(self.telegram, "scan", None)
+        if scan is not None:
+            async with scan(peer, expected_account=self.account) as session:
+                boundary = await session.boundary()
+                after = max(boundary, self.cursor.get(peer, 0))
+                # A filtered-out cached item would otherwise advance the durable
+                # cursor without ever going through the fresh /ready check.
+                messages = session.messages(after, can_reuse=lambda item: (
+                    item.topic is None and self.eligible(peer, item, warn=False)))
+                return await self._collect(peer, remaining, boundary, after, messages, session)
         boundary = await self.telegram.boundary(peer, expected_account=self.account)
         after = max(boundary, self.cursor.get(peer, 0))
         messages = self.telegram.messages(peer, after, expected_account=self.account)
+        posts = await self._collect(peer, remaining, boundary, after, messages)
+        if (not posts and after and self.cursor[peer] == after
+                and isinstance(self.telegram, DiagnosticTelegram)):
+            # Rewind only at EOF, after the last pending album has been consumed.
+            if self.batch:
+                self.loop_pending = True
+                return 0
+            self.cursor[peer] = 0
+            messages = self.telegram.messages(peer, 0, expected_account=self.account)
+            return await self._collect(peer, remaining, 0, 0, messages)
+        return posts
+
+    async def _collect(self, peer, remaining, boundary, after, messages, session=None):
         limit = min(remaining, self.rng.randint(2, 3))
         items = []
         boundaries = {None: boundary}
@@ -231,7 +275,8 @@ class MediaQueue:
                 if not self.eligible(peer, item):
                     continue
                 if item.topic not in boundaries:
-                    boundaries[item.topic] = await self.telegram.boundary(peer, expected_account=self.account, item=item)
+                    boundaries[item.topic] = (await session.boundary(item) if session else
+                                              await self.telegram.boundary(peer, expected_account=self.account, item=item))
                 if item.id <= boundaries[item.topic]:
                     continue
                 if not same_album:
@@ -256,8 +301,11 @@ class ReadDelivery:
         for owner, peer, topic, message in pending:
             if owner == account:
                 try:
-                    await self.telegram.mark_read(peer, message, expected_account=owner, topic=topic or None)
-                except TelegramError:
+                    with background_rpc():
+                        await self.telegram.mark_read(peer, message, expected_account=owner, topic=topic or None)
+                except TelegramError as exc:
+                    if exc.status == 429:
+                        return
                     continue
                 self.store.delivered(owner, peer, topic, message)
 

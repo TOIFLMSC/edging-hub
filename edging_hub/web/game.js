@@ -181,10 +181,15 @@ export function openGame(main, preset, remote, back, showResult, notifyRepost, g
         <input type="checkbox" aria-label="Автоподтверждение Edge"><span></span>
       </label></div>
     <small class="game-error" data-storage role="status"></small><small class="game-error" data-error role="status"></small>
-    <div class="beat-readout glass" data-beat-readout hidden><span data-pattern></span><strong data-bpm>0 BPM</strong><small data-tempo-cap hidden></small></div>
+    <div class="beat-readout glass" data-beat-readout tabindex="0" role="group" aria-label="Темп метронома" hidden><span data-pattern></span><strong data-bpm>0 BPM</strong><small data-tempo-cap hidden></small></div>
     <div class="beat-track" aria-label="Дорожка метронома"><div class="beats"></div><i class="pointer"></i></div>`;
   main.append(stage);
   const q = selector=>stage.querySelector(selector);
+  // Chrome can defer :active until after a touch is released.
+  for (const block of [q('[data-beat-readout]'),q('.game-center')]) {
+    const touch=event=>block.toggleAttribute('data-touching',event.targetTouches.length>0);
+    for (const type of ['touchstart','touchend','touchcancel']) block.addEventListener(type,touch,{passive:true});
+  }
   const updateMotion=gameMotion(stage,q('.motion-scene'),q('.motion-effects'));
   const updateCivetMotion=civetMotion(q('[data-civet-motion]'));
   const handyButton=q('[data-open-handy]');
@@ -234,6 +239,10 @@ export function openGame(main, preset, remote, back, showResult, notifyRepost, g
   const soundButton=q('[data-sound]'), sound=new BrowserMetronome();
   const placeholder=q('[data-media-placeholder]'), preparing=q('[data-preparing]');
   const telegram=new TelegramPlayer(stage,mediaStatus,q('[data-telegram-audio]'),mediaLevel,gameElapsed,syncRepost,showBackdrop);
+  if (account?.diagnostic) {
+    telegram.diagnostic=local.diagnostic;
+    sound.onBeat=account.diagnostic.onBeat;
+  }
   let socket, ticket, frame, state, beat, received=performance.now(), raf, retry, disposed=false;
   let serverClock=new ServerClock();
   let gameId, ownedGameId, localURL, busy=false, ending=false, sleeping=false;
@@ -815,6 +824,10 @@ export function openGame(main, preset, remote, back, showResult, notifyRepost, g
     const inPrompt=Boolean(fullConfirm || ruinConfirm) && !claim;
     const destination=inPrompt ? cue : dialogue;
     cue.hidden=destination!==cue || !line || line.replace(/[.!?]+$/u,'')===title;
+    const dimHud=Boolean(state && data.control && phase!=='paused' && phase!=='finished' &&
+      !data.handy_waiting && !data.civet_handy_lost && !state.civet_fallback);
+    q('[data-beat-readout]').classList.toggle('hud-fade',dimHud);
+    q('.game-center').classList.toggle('hud-fade',dimHud && Boolean(ready || question));
     dialogue.hidden=destination!==dialogue || !line || Boolean(ready || question || claim || refill);
     if (destination.textContent!==line) destination.textContent=line;
     if (refillCopy) {
@@ -1050,6 +1063,8 @@ export function openGame(main, preset, remote, back, showResult, notifyRepost, g
       serviceMarks.hidden=true;
       finishButton.hidden=true;
       frame={...frame,control:false}; pauseRequested=false; syncMedia(); clearMedia();
+      q('[data-beat-readout]').classList.remove('hud-fade');
+      q('.game-center').classList.remove('hud-fade');
       showMixer(false,false); mixerButton.hidden=true;
       syncPromptTimer();
       q('[data-file]').disabled=primary.disabled=pause.disabled=true;

@@ -340,6 +340,115 @@ class ProMockCloud(MockCloud):
         return await super().request(method, path, body)
 
 
+def test_recovery_from_failed_profile_read_requires_one_confirmed_stop():
+    async def run():
+        now, remote, cloud = await prepare(ProMockCloud())
+        cloud.arm(True, auto_reconnect=True)
+        cloud.heartbeat()
+        cloud.sync(sample(now[0]))
+        await cloud.step()
+        request = remote.request
+        paths = []
+
+        async def fail_profile(method, path, body=None):
+            paths.append(path)
+            if path == '/settings/slider' and paths.count(path) == 1:
+                raise HandyCloudUnavailable('offline')
+            return await request(method, path, body)
+
+        remote.request = fail_profile
+        for _ in range(3):
+            now[0] += .4
+            cloud.heartbeat()
+            cloud.sync(sample(now[0]))
+            await cloud.step()
+        assert cloud.playing and not cloud.recovering
+        assert paths.count('/hsp/stop') == paths.count('/hsp/flush') == paths.count('/hsp/state') == 1
+        assert paths.index('/hsp/state') < paths.index('/hsp/setup') < paths.index('/hsp/play')
+        assert paths[paths.index('/hsp/play') - 1] == '/settings/slider'
+
+    asyncio.run(run())
+
+
+def test_refill_starts_early_when_a_slow_write_reduces_the_safe_buffer():
+    async def run():
+        now, remote, cloud = await prepare(ProMockCloud())
+
+        async def slow_write(path):
+            if path == '/hsp/play':
+                now[0] += .30
+                cloud.heartbeat()
+                cloud.sync(sample(now[0]))
+
+        remote.before = slow_write
+        await cloud.step()
+        assert cloud.playing
+        remote.before = None
+        cloud.heartbeat()
+        cloud.sync(sample(now[0]))
+        await cloud.step()
+        assert remote.calls[-1][1] == '/hsp/add'
+        assert cloud.stream.points[-1][0] - now[0] == pytest.approx(HORIZON)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('stale', [False, True])
+def test_late_add_ack_cannot_extend_the_old_buffer(stale):
+    async def run():
+        now, remote, cloud = await prepare(ProMockCloud())
+        cloud.auto_reconnect = True
+        await cloud.step()
+        old_end = cloud.stream.points[-1][0]
+        request = remote.request
+
+        async def reply(method, path, body=None):
+            result = await request(method, path, body)
+            if path == '/hsp/add' and stale:
+                return result | {'tail_point_stream_index': remote.tail - 1}
+            if path == ('/hsp/state' if stale else '/hsp/add'):
+                now[0] = old_end
+                cloud.heartbeat()
+                cloud.sync(sample(now[0]))
+            return result
+
+        remote.request = reply
+        now[0] += .4
+        cloud.heartbeat()
+        cloud.sync(sample(now[0]))
+        await cloud.step()
+        assert not cloud.armed and not cloud.playing and not remote.playing
+        assert not cloud.recovering and cloud.faulted
+        assert [path for _, path, _ in remote.calls].count('/hsp/add') == 1
+
+    asyncio.run(run())
+
+
+def test_periodic_stroke_check_skips_only_a_recent_profile_measurement():
+    async def run():
+        now, remote, cloud = await prepare(ProMockCloud())
+        await cloud.step()
+        request = remote.request
+        checks = []
+
+        async def track(method, path, body=None):
+            checks.append(path)
+            return await request(method, path, body)
+
+        remote.request = track
+        await cloud.check_active_stroke(periodic=True)
+        assert checks == ['/slider/stroke']
+        now[0] += .4
+        cloud.heartbeat()
+        cloud.sync(sample(now[0]))
+        remote.settings['x_max_speed'] = 800
+        await cloud.step()
+        assert checks[1] == '/settings/slider'
+        assert not cloud.armed and not cloud.playing and not remote.playing
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('phase', ['watch', 'first_play', 'refill', 'replacement'])
 def test_handy_pro_disarms_if_device_settings_change(phase):
     async def run():

@@ -22,6 +22,8 @@ from .civet.browser import BrowserTransport
 from .civet.capture import CivetCapture
 from .civet_routes import civet_router
 from .deployment import game_start
+from .diagnostic_lab import can_diagnose, diagnostic_router
+from .diagnostic_lab_media import LabMedia, bind_profiles
 from .duration import estimate_duration
 from .handy import StrokeEdit
 from .handy_cloud import CloudCredentials, HandyCloudError, MAX_POSITION
@@ -74,6 +76,9 @@ def create_app(path: Path, *, telegram=None, handy_output=None, handy_cloud=None
     buffer = Prefetch(telegram, store, cache)
     buffer.reconcile()
     connecting_handy = asyncio.Lock()
+    root = deployment_root or path.parent
+    bind_profiles(live, handy_keys, connecting_handy)
+    lab_media = LabMedia(live, telegram, handy_keys, public_origin, root)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -87,6 +92,8 @@ def create_app(path: Path, *, telegram=None, handy_output=None, handy_cloud=None
                 if civet is not None:
                     civet.stream.poll()
                 live.tick()
+                if lab_media.player:
+                    await lab_media.cleanup()
                 if handy_cloud is not None and live.handy_selected:
                     elapsed = perf_counter() - started
                     if started - previous >= .15 or elapsed >= .15:
@@ -131,13 +138,14 @@ def create_app(path: Path, *, telegram=None, handy_output=None, handy_cloud=None
                         await reports
                         await civet.log.flush()
                 finally:
+                    await lab_media.cleanup(force=True)
                     await telegram.close()
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.live = live
-    app.include_router(browser_router(live,handy_keys,connecting_handy,deployment_root or path.parent,
+    app.include_router(diagnostic_router(live, handy_keys, connecting_handy, public_origin, root))
+    app.include_router(browser_router(live,handy_keys,connecting_handy,root,
                                       revision is not None,public_origin))
-    app.add_middleware(WebOrigin, public_origin=public_origin)
     app.include_router(telegram_router(telegram))
     app.include_router(player_media_router(live, telegram, delivery, buffer))
     if civet is not None:
@@ -151,6 +159,9 @@ def create_app(path: Path, *, telegram=None, handy_output=None, handy_cloud=None
     async def telegram_error(request, exc):
         headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else {}
         return JSONResponse({"detail": str(exc)}, status_code=exc.status, headers=headers)
+
+    app.add_middleware(lab_media.middleware, handler=telegram_error)
+    app.add_middleware(WebOrigin, public_origin=public_origin)
 
     @app.middleware("http")
     async def local_commands(request: Request, call_next):
@@ -170,8 +181,12 @@ def create_app(path: Path, *, telegram=None, handy_output=None, handy_cloud=None
         return {"service": "edging_hub", "stage": 4, "status": "ok", "revision": revision, "account_mode": "local"}
 
     @app.get("/api/live")
-    async def active_game():
-        return {"preset": live.preset, "id": live.game.id} if live.active() else {"preset": None, "id": None}
+    async def active_game(request: Request):
+        active = live.active() and not getattr(live.browser_run, 'diagnostic', False)
+        result = {"preset": live.preset, "id": live.game.id} if active else {"preset": None, "id": None}
+        if can_diagnose(request, handy_keys, public_origin, root):
+            result["diagnostics"] = True
+        return result
 
     @app.post("/api/live/{game}/finish")
     async def finish_game(game: str):
@@ -183,6 +198,8 @@ def create_app(path: Path, *, telegram=None, handy_output=None, handy_cloud=None
 
     @app.post("/api/live")
     async def game_command(cmd: Command, request: Request):
+        if cmd.action == 'play' and (cmd.preset == 'diagnostic' or getattr(live, 'diagnostic_locked', lambda: False)()):
+            raise HTTPException(409, 'Диагностика требует отдельной вкладки и свободного стенда')
         if live.browser_available and cmd.action == 'play':
             raise HTTPException(409, 'Обновите вкладку для локальной игры')
         if (cmd.action in {"play", "claim"} and request.headers.get("origin")

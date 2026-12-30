@@ -1,16 +1,18 @@
 import asyncio
 import json
+import sys
 from contextlib import closing
 from random import Random
+from types import SimpleNamespace
 
 import pytest
 
 from fastapi.testclient import TestClient
 
 from edging_hub import browser_run
-from edging_hub.browser_engine import Engine
+from edging_hub.browser_engine import Engine, FetchCloud
 from edging_hub.browser_run import Update, restore, synchronize
-from edging_hub.handy_cloud import CloudAPI, HandyCloudUnconfirmed
+from edging_hub.handy_cloud import CloudAPI, CloudCredentials, HandyCloudUnconfirmed
 from edging_hub.live import LiveGame
 from edging_hub.session import Session
 from edging_hub.store import Store
@@ -117,6 +119,77 @@ def test_engine_parity_over_first_99_seconds(tmp_path):
 def test_timeout_decode_in_shared_transport():
     with pytest.raises(HandyCloudUnconfirmed):
         CloudAPI.decode('/hsp/add',{'error':{'code':1002}},1.,1.5)
+
+
+@pytest.mark.parametrize('failure,retry', [
+    ('network', True), ('timeout', True), ('http_429', False), ('http_503', False),
+    ('device_timeout', False), ('device_offline', False), ('json', False), ('size', False),
+])
+def test_browser_retries_only_transient_profile_reads(monkeypatch, failure, retry):
+    from test_handy_cloud import ProMockCloud, prepare, sample
+
+    async def run():
+        now, remote, cloud = await prepare(ProMockCloud())
+        await cloud.step()
+        now[0] += .4
+        cloud.heartbeat()
+        cloud.sync(sample(now[0]))
+        calls, diagnostics = [], []
+        cloud.diagnostic = lambda *event: diagnostics.append(event)
+        credentials = CloudCredentials(connection_key='private-connection', api_key='private-token')
+        cloud.client = FetchCloud(credentials, cloud)
+
+        async def request(method, path, headers, body, timeout):
+            calls.append((path, timeout))
+            assert timeout > 0
+            if len(calls) == 1:
+                if failure == 'json':
+                    return SimpleNamespace(payload='private-token')
+                if failure.startswith('device_'):
+                    error = 1002 if failure == 'device_timeout' else 1001
+                    return SimpleNamespace(payload=json.dumps({'error': {'code': error}}))
+                return SimpleNamespace(failure=failure)
+            result = await remote.request(method, path, json.loads(body) if body else None)
+            return SimpleNamespace(payload=json.dumps({'result': result}))
+
+        monkeypatch.setitem(sys.modules, 'js', SimpleNamespace(cloudRequest=request))
+        await cloud.step()
+        paths = [path for path, _ in calls]
+        assert paths.count('/settings/slider') == 1 + retry
+        assert paths.count('/hsp/add') == retry
+        assert cloud.playing is retry
+        assert any(event[:2] == ('settings_slider', failure) for event in diagnostics)
+        assert 'private-' not in repr(diagnostics)
+
+    asyncio.run(run())
+
+
+def test_browser_deadlines_follow_rtt_buffer_and_ownership():
+    from test_handy_cloud import ProMockCloud, prepare
+
+    async def run():
+        now, _, cloud = await prepare(ProMockCloud())
+        await cloud.step()
+        client = FetchCloud(CloudCredentials(connection_key='device', api_key='token'), cloud)
+        now[0] += .2
+        assert client.timeout_ms('/hsp/add') > 1000
+        assert client.timeout_ms('/settings/slider') > 1000
+        baseline = client.timeout_ms('/hsp/add')
+        client.rtt['/hsp/add'] = .45
+        assert baseline < client.timeout_ms('/hsp/add') <= 1560
+        cloud.stream.rtt = .24
+        assert client.timeout_ms('/settings/slider') <= 1200
+        now[0] += 1.35
+        assert client.timeout_ms('/settings/slider') == 0
+        assert 0 < client.timeout_ms('/hsp/add') <= 210
+        cloud.lease_until = now[0] + .1
+        assert 0 < client.timeout_ms('/hsp/add') <= 60
+        cloud.stopping = True
+        assert client.timeout_ms('/hsp/state') == 1000
+        assert client.timeout_ms('/hsp/stop') == 1000
+        assert client.timeout_ms('/hsp/flush') == 1000
+
+    asyncio.run(run())
 
 
 def test_retire_waits_for_recheck_after_a_late_failed_write():

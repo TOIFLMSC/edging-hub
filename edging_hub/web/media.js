@@ -14,6 +14,7 @@ async function responseError(response, fallback) {
     if (Number.isFinite(ms)) error.delay=Math.max(1000,Math.min(ms,2147483000));
   }
   error.status=response.status;
+  error.retained=response.headers.get('X-Offer-Retained')==='1';
   return error;
 }
 
@@ -40,8 +41,12 @@ export class TelegramPlayer {
     if (lease?.ticket!==this.lease?.ticket || lease?.session!==this.lease?.session) {
       const incoming=this.incoming;
       this.suspend();
+      this.cancelWait();
       this.release(this.item);
+      this.release(this.previous);
       this.release(incoming);
+      this.remove(this.incoming);
+      this.incoming=null;
       this.remove(this.item);
       this.remove(this.previous);
       this.item=this.previous=null;
@@ -57,12 +62,18 @@ export class TelegramPlayer {
       this.suspend();
       return;
     }
-    if (this.run || this.transitioning) return;
+    if (this.run) return;
     const run=new AbortController();
     this.run=run;
+    if (this.wait) this.countdown(run);
+    if (this.previous && !this.item.framePresented) this.keepPlaying(this.previous);
     if (this.item?.skipPending && !this.item.done) this.end(run,this.item,this.item.skipDirection);
     else if (this.item && !this.item.done) this.display(run,this.item);
-    else if (!this.replayFailed) this.next(run);
+    else {
+      this.keepPlaying(this.item);
+      if (this.incoming) this.advance(run);
+      else if (!this.replayFailed) this.next(run);
+    }
   }
 
   setHidden(hidden) {
@@ -70,7 +81,7 @@ export class TelegramPlayer {
     this.hidden=hidden;
     this.link.hidden=hidden || !this.link.hasAttribute('href');
     if (!hidden && this.item && !this.item.done) this.paint(this.item);
-    this.syncVideoSound();
+    this.setVolume();
     this.backdropChanged();
     this.mediaChanged();
   }
@@ -104,12 +115,10 @@ export class TelegramPlayer {
     if (!this.run) return;
     this.run.abort();
     this.run=null;
-    this.loading=false;
     clearTimeout(this.timer);
-    clearTimeout(this.fetchTimer);
+    clearTimeout(this.waitTimer);
     this.syncVideoSound();
-    this.remove(this.incoming);
-    this.incoming=null;
+    this.cancelLoading(this.incoming?.retained);
     for (const item of [this.item,this.previous]) {
       if (!item) continue;
       clearTimeout(item.progressTimer);
@@ -120,6 +129,18 @@ export class TelegramPlayer {
       if (item.node instanceof HTMLVideoElement) item.node.pause();
     }
     if (!this.hidden && this.item && !this.item.painted) this.paint(this.item);
+  }
+
+  cancelLoading(keepOffer=false) {
+    clearTimeout(this.fetchTimer);
+    this.transfer?.abort();
+    this.transfer=null;
+    if (keepOffer) {
+      this.incoming.validating=false;
+      return;
+    }
+    this.remove(this.incoming);
+    this.incoming=null;
   }
 
   remove(item) {
@@ -156,36 +177,41 @@ export class TelegramPlayer {
   }
 
   setVolume() {
-    for (const item of [this.item,this.incoming]) {
+    for (const item of [this.item,this.previous,this.incoming]) {
       if (!(item?.node instanceof HTMLVideoElement)) continue;
       item.node.volume=Number(this.volume.value)/100;
-      item.node.muted=item.kind==='gif' || item.mutedByPolicy || Number(this.volume.value)===0;
+      const pending=item===this.item && !item.framePresented && this.previous?.node instanceof HTMLVideoElement;
+      item.node.muted=this.hidden || pending || item.kind==='gif' || item.mutedByPolicy || Number(this.volume.value)===0;
     }
     this.syncVideoSound();
   }
 
   syncVideoSound() {
-    const item=this.item;
+    const item=this.presented();
     this.audioButton.hidden=!(this.run && !this.hidden && item?.framePresented &&
-      !item.done && item.mutedByPolicy && Number(this.volume.value)>0);
+      item.mutedByPolicy && Number(this.volume.value)>0);
   }
 
   async enableVideoSound() {
-    const item=this.item, run=this.run;
+    const item=this.presented(), run=this.run;
     if (this.audioButton.hidden || !this.active(run)) return;
     item.node.muted=false;
     try {
       await item.node.play();
-      if (!this.active(run) || item!==this.item || item.done) return;
+      if (!this.active(run) || item!==this.presented()) return;
       item.mutedByPolicy=false;
       this.setVolume();
     } catch {
-      if (item===this.item && !item.done && !item.events.signal.aborted) item.node.muted=true;
+      if (item===this.presented() && !item.events.signal.aborted) item.node.muted=true;
     }
   }
 
+  presented() {
+    return this.item?.framePresented ? this.item : this.previous;
+  }
+
   repostable() {
-    const item=this.item;
+    const item=this.presented();
     return !this.hidden && this.run && this.active(this.run) && item?.confirmed && !item.node.hidden && item.node.isConnected
       ? item : null;
   }
@@ -211,8 +237,52 @@ export class TelegramPlayer {
     this.fetchTimer=setTimeout(()=>{if (this.active(run)) this.next(run);},delay);
   }
 
+  report(operation,outcome,started,value=0) {
+    if (!this.diagnostic) return;
+    try {
+      this.diagnostic({component:'player',operation,outcome,
+        elapsed_ms:Math.round(performance.now()-started),value});
+    } catch { /* Diagnostics must not interrupt playback. */ }
+  }
+
+  waitForRetry(run,error) {
+    const seconds=Math.ceil((error.delay ?? retryDelay)/1000);
+    const started=performance.now();
+    this.wait={started,until:started+(error.delay ?? retryDelay),seconds};
+    this.report('wait','start',started,seconds);
+    this.countdown(run);
+  }
+
+  countdown(run) {
+    const wait=this.wait;
+    if (!this.active(run) || !wait) return;
+    clearTimeout(this.waitTimer);
+    const remaining=wait.until-performance.now();
+    if (remaining<=0) {
+      this.wait=null;
+      this.report('wait','ok',wait.started,wait.seconds);
+      this.announce('Ищем следующее медиа…');
+      if (this.incoming) this.advance(run);
+      else this.next(run);
+      return;
+    }
+    this.announce('Ждём Telegram · '+Math.ceil(remaining/1000)+' с');
+    this.waitTimer=setTimeout(()=>this.countdown(run),Math.min(1000,remaining));
+  }
+
+  cancelWait() {
+    clearTimeout(this.waitTimer);
+    if (this.wait) this.report('wait','cancelled',this.wait.started,this.wait.seconds);
+    this.wait=null;
+  }
+
   replayFailure(run, index, error) {
-    const retryable=!error.status || [409,429,500,502,503,504].includes(error.status);
+    if (error.status===429) {
+      this.target=index;
+      this.waitForRetry(run,error);
+      return;
+    }
+    const retryable=!error.status || [409,500,502,503,504].includes(error.status);
     const delay=error.delay ?? 350;
     if (retryable && this.replayRetries<2 && delay<=8000) {
       this.replayRetries++;
@@ -258,28 +328,31 @@ export class TelegramPlayer {
   }
 
   async next(run) {
-    if (!this.active(run) || this.loading || this.incoming) return;
+    if (!this.active(run) || this.transfer || this.incoming || this.wait) return;
     const target=this.target;
     const transfer=new AbortController();
-    const cancel=()=>transfer.abort();
-    run.signal.addEventListener('abort',cancel,{once:true});
+    const operation=target==null?'next':'replay';
+    const started=performance.now();
+    this.report(operation,'start',started);
     let token, timer, readingBody=false;
     const expectData=()=>{
       clearTimeout(timer);
-      timer=setTimeout(cancel,transferIdleWait);
+      timer=setTimeout(()=>transfer.abort(),transferIdleWait);
     };
-    this.loading=true;
+    this.transfer=transfer;
+    const current=()=>this.active(run) && this.transfer===transfer;
     try {
       expectData();
       const response=await this.post(target==null?'next':'replay/'+target,transfer);
-      if (!this.active(run)) return;
+      if (!current()) return;
       if (response.headers.has('X-History-Count')) {
         this.historyCount=Number(response.headers.get('X-History-Count'));
         this.mediaChanged();
       }
       if (response.status===202 || response.status===204) {
         const buffer=response.status===202?await response.json():{};
-        if (!this.active(run)) return;
+        if (!current()) return;
+        this.report(operation,'ok',started,response.status);
         if (buffer.message || !this.item || this.item.done) this.announce(buffer.message ||
           (buffer.planned? (this.hasFrame()?'Ищем следующее медиа…':'Готовим первое медиа…'):
             'Подходящих непрочитанных вложений пока нет'));
@@ -301,14 +374,15 @@ export class TelegramPlayer {
       const blob=await new Response(monitored,{headers:response.headers}).blob();
       readingBody=false;
       clearTimeout(timer);
-      if (!this.active(run)) return;
+      if (!current()) return;
+      this.report(operation,'ok',started);
       const isVideo=kind==='video' || (kind==='gif' && blob.type.startsWith('video/'));
       const useDecoder=blob.type==='image/gif' && typeof ImageDecoder!=='undefined';
       const node=isVideo ? this.idleVideos.pop() ?? document.createElement('video') :
         document.createElement(useDecoder?'canvas':'img');
       const url=useDecoder?null:URL.createObjectURL(blob);
       const item={node,url,token,kind,duration:Number(response.headers.get('X-Media-Duration')),
-        index:target,
+        index:target,requestedAt:started,
         notice:decodeURIComponent(response.headers.get('X-Media-Notice') || ''),
         elapsed:0,started:null,painted:false,confirmed:false,mutedByPolicy:false,events:new AbortController()};
       if (useDecoder) item.gif=new GifPlayer(node);
@@ -344,7 +418,8 @@ export class TelegramPlayer {
         node.decode().then(decoded,()=>this.defer(run,item));
       }
     } catch(error) {
-      if (this.active(run)) {
+      if (current()) {
+        this.report(operation,error.status===429?'rate_limited':'error',started,error.status);
         if (readingBody) {
           const message=transfer.signal.aborted ? 'Файл слишком долго загружается.' : 'Загрузка файла прервалась.';
           await this.rejectOffer(run,token,target,message+' Ищем следующее медиа…');
@@ -353,23 +428,28 @@ export class TelegramPlayer {
         this.announce(this.waitMessage(error));
         if (target!=null) {
           this.replayFailure(run,target,error);
-        } else this.poll(run,error.delay ?? (error.status===409?200:retryDelay));
+        } else if (error.status===429) this.waitForRetry(run,error);
+        else this.poll(run,error.delay ?? (error.status===409?200:retryDelay));
       }
     } finally {
       clearTimeout(timer);
-      run.signal.removeEventListener('abort',cancel);
-      if (this.active(run)) this.loading=false;
+      if (this.transfer===transfer) this.transfer=null;
+      else this.report(operation,'cancelled',started);
     }
   }
 
   async advance(run) {
     const item=this.incoming;
-    if (!this.active(run) || !item?.decoded || item.validating || (this.item && !this.item.done)) return;
+    if (!this.active(run) || this.wait || !item?.decoded || item.validating || (this.item && !this.item.done)) return;
     item.validating=true;
+    const started=performance.now();
+    this.report('ready','start',started);
     try {
-      const response=await this.post('ready',run,item.token);
+      const signal=AbortSignal.any([run.signal,item.events.signal]);
+      const response=await this.post('ready',{signal},item.token);
       if (!this.active(run) || this.incoming!==item) return;
       if (response.status!==204) throw await responseError(response,'Не удалось проверить медиа Telegram');
+      this.report('ready','ok',started);
       item.link=response.headers.get('X-Media-Link');
       this.incoming=null;
       this.previous=this.item;
@@ -379,14 +459,22 @@ export class TelegramPlayer {
       this.replayFailed=false;
       this.unavailableHistory.clear();
       this.mediaChanged();
-      this.syncVideoSound();
+      this.setVolume();
       this.display(run,item);
     } catch(error) {
       if (!this.active(run) || this.incoming!==item) return;
+      this.report('ready',error.status===429?'rate_limited':'error',started,error.status);
+      if (error.status===429 && error.retained) {
+        item.validating=false;
+        item.retained=true;
+        this.waitForRetry(run,error);
+        return;
+      }
       this.incoming=null;
       this.remove(item);
       this.announce(this.waitMessage(error,true));
-      if (item.index==null) this.poll(run,error.delay ?? (error.status===409?0:retryDelay));
+      if (item.index==null && error.status===429) this.waitForRetry(run,error);
+      else if (item.index==null) this.poll(run,error.delay ?? (error.status===409?0:retryDelay));
       else this.replayFailure(run,item.index,error);
     }
   }
@@ -403,8 +491,36 @@ export class TelegramPlayer {
     if (this.item!==item) return;
     this.item=this.previous;
     this.previous=null;
-    if (this.item) this.currentStatus(this.item);
+    if (this.item) {
+      this.currentStatus(this.item);
+      if (this.run) this.keepPlaying(this.item);
+    }
     else this.setStatus('');
+  }
+
+  keepPlaying(item) {
+    if (!item?.visible || !this.run) return;
+    item.gif?.play();
+    const {node}=item;
+    if (!(node instanceof HTMLVideoElement)) return;
+    node.loop=true;
+    if (node.ended) node.currentTime=0;
+    if (node.paused) node.play().catch(()=>{
+      if (this.run && item===this.presented() && node.paused) {
+        item.mutedByPolicy=true;
+        node.muted=true;
+        this.syncVideoSound();
+        node.play().catch(()=>{});
+      }
+    });
+  }
+
+  stopPrevious() {
+    const previous=this.previous;
+    if (!previous) return;
+    previous.gif?.pause();
+    if (previous.node instanceof HTMLVideoElement) previous.node.pause();
+    this.setVolume();
   }
 
   display(run,item) {
@@ -416,7 +532,7 @@ export class TelegramPlayer {
       watchProgress?.();
       item.framePresented=true;
       node.classList.remove('pending-frame');
-      this.syncVideoSound();
+      this.stopPrevious();
       this.paint(item);
     };
     if (!item.framePresented && this.previous && node instanceof HTMLVideoElement) node.classList.add('pending-frame');
@@ -486,12 +602,14 @@ export class TelegramPlayer {
       const run=this.run;
       if (run) item.started??=performance.now();
       if (this.hidden && !item.painted) {
+        this.stopPrevious();
         if (run) this.scheduleEnd(run,item);
         return;
       }
       item.visible=true;
       this.currentStatus(item);
       if (!item.painted) {
+        this.report('frame','ok',item.requestedAt);
         item.painted=true;
         item.paintedAt=performance.now()/1000;
         item.shownAt=this.gameElapsed();
@@ -573,9 +691,7 @@ export class TelegramPlayer {
     clearTimeout(item.progressTimer);
     this.syncVideoSound();
     clearTimeout(this.timer);
-    const {node}=item;
-    item.gif?.pause();
-    if (node instanceof HTMLVideoElement) node.pause();
+    this.keepPlaying(item);
     const index=item.index ?? this.historyCount;
     const desired=index+direction;
     if (0<=desired && desired<this.historyCount) this.target=desired;
@@ -585,7 +701,7 @@ export class TelegramPlayer {
       this.remove(item);
       this.restorePrevious(item);
     }
-    if (this.target!==null) await this.restartForReplay();
+    if (this.target!==null) this.restartForReplay();
     else {
       this.release(item);
       if (this.incoming) this.advance(run);
@@ -594,21 +710,19 @@ export class TelegramPlayer {
     this.mediaChanged();
   }
 
-  async restartForReplay() {
+  restartForReplay() {
     const incoming=this.incoming;
-    this.transitioning=true;
-    this.suspend();
-    try {
-      await Promise.all([this.release(incoming),this.release(this.item)]);
-    } finally {
-      this.transitioning=false;
-      this.mediaChanged();
-    }
+    this.cancelLoading();
+    this.release(incoming);
+    this.release(this.item);
+    this.next(this.run);
+    this.mediaChanged();
   }
 
   canNavigate(direction) {
-    if (!this.run || this.target!==null || this.item?.finishing) return false;
+    if (!this.run || this.item?.finishing) return false;
     const index=this.item?.index ?? this.historyCount;
+    if (this.target!==null) return !!this.wait && this.target!==index+direction && index+direction>=0;
     return direction===1 ? Boolean(this.replayFailed || (this.item && !this.item.done)) : index>0;
   }
 
@@ -650,6 +764,9 @@ export class TelegramPlayer {
     } else seconds=settings.photo_seconds;
     if (Number.isFinite(seconds)) this.timer=setTimeout(end,Math.max(0,seconds*1000-elapsed-(performance.now()-started)));
     item.endRun=run;
-    if (item.confirmed && (item.index==null || item.index+1>=this.historyCount)) this.next(run);
+    if (item.confirmed && (item.index==null || item.index+1>=this.historyCount)) {
+      if (this.incoming) this.advance(run);
+      else this.next(run);
+    }
   }
 }

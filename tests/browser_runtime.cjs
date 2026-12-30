@@ -42,14 +42,31 @@ async function run() {
     browser=await chromium.launch({channel:'chrome',headless:true});
     const page=await browser.newPage({viewport:{width:1280,height:800}});
     await page.addInitScript(require('./civet_mock.cjs'));
+    await page.addInitScript(()=>{
+      const WorkerClass=globalThis.Worker;
+      globalThis.handyDiagnostics=[];
+      globalThis.Worker=class extends WorkerClass{
+        constructor(...args){
+          super(...args);
+          this.addEventListener('message',({data})=>{
+            if(data.diagnostic?.component==='handy')globalThis.handyDiagnostics.push(data.diagnostic);
+          });
+        }
+      };
+    });
     const pageErrors=[];
     page.on('pageerror',error=>pageErrors.push(error.message));
     const button=name=>page.getByRole('button',{name,exact:true});
     const cloud={playing:false,points:0,tail:0,stream:null,paths:[]};
+    await page.context().route('**/*',route=>route.request().url().startsWith(url+'/')?route.continue():route.abort());
     await page.context().route('https://www.handyfeeling.com/**',async route=>{
       const req=route.request(),path=req.url().split('/v3')[1],body=req.postDataJSON();
       cloud.paths.push(path);
       if(cloud.down)return route.abort();
+      if(cloud.playing && path==='/settings/slider' && !cloud.profileFailure){
+        cloud.profileFailure=true;
+        return route.abort();
+      }
       if(req.headers().authorization!=='Bearer fixture-token'||req.headers()['x-connection-key']!=='fixture-device')
         return route.fulfill({status:401});
       const replies={
@@ -109,6 +126,13 @@ async function run() {
     await button('Handy').click();
     await button('Начать сессию').click();
     await until(()=>cloud.paths.includes('/hsp/add') && accepted.length>=2,19000);
+    const diagnostics=await page.evaluate(()=>globalThis.handyDiagnostics);
+    assert.ok(diagnostics.some(d=>d.operation==='settings_slider' && d.outcome==='network'));
+    assert.ok(diagnostics.some(d=>d.operation==='profile_retry' && d.outcome==='network'));
+    assert.ok(diagnostics.some(d=>d.operation==='buffer' && d.outcome==='confirmed' && d.value>0));
+    assert.ok(!JSON.stringify(diagnostics).includes('fixture-'));
+    assert.equal(cloud.paths.filter(path=>path==='/hsp/play').length,1);
+    assert.ok(!cloud.paths.includes('/hsp/stop'));
     assert.deepEqual(accepted[0],accepted[1]);
     const additions=()=>cloud.paths.filter(path=>path==='/hsp/add').length;
     const before=additions();
@@ -163,8 +187,10 @@ async function run() {
     console.log('PASS Chrome: local clock, Cloud mock, journal retry, VPS interruption, BLE loss and reconnect.');
   }catch(error){
     console.error(errors.slice(-550));
-    for(const context of browser?.contexts()??[]) for(const p of context.pages())
+    for(const context of browser?.contexts()??[]) for(const p of context.pages()){
+      console.error(await p.evaluate(()=>globalThis.handyDiagnostics?.slice(-16)));
       console.error((await p.locator('body').innerText()).slice(-450));
+    }
     throw error;
   } finally {
     await browser?.close();

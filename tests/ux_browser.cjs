@@ -18,6 +18,152 @@ async function openLaunch(page, url) {
   await button(page, 'Запустить').click();
 }
 
+async function checkHud(main, url) {
+  const [preset] = await (await main.request.get(url + '/api/presets')).json();
+  for (const touch of [false, true]) {
+    const page = await main.context().browser().newPage({
+      viewport: touch ? {width: 375, height: 780} : {width: 1280, height: 800}, hasTouch: touch,
+    });
+    const errors = [], actions = [];
+    page.on('pageerror', error => errors.push(error.message));
+    page.setDefaultTimeout(4000);
+    try {
+      let socket;
+      const frame = (state, extra = {}) => socket.send(JSON.stringify({
+        control: true, volume: 0, name: preset.name, ...extra,
+        state: state && {id:'hud', elapsed:8, actions:['pause'], hide_event_counts:true, bpm:120,
+          tempo_cap:180, edge_confirm_allowed:true, ...state},
+        beat: {ticks:[], mask:[], clock:0, pattern:'double', bpm:120},
+      }));
+      await page.routeWebSocket('**/api/live/ws', client => {
+        if (socket) return; // Keep the reconnect pending until the disconnected HUD is checked.
+        socket = client;
+        frame(null, {ticket: 'test'});
+      });
+      await page.route(url + '/api/live', route => {
+        if (route.request().method() !== 'POST') return route.continue();
+        actions.push(route.request().postDataJSON().action);
+        return route.fulfill({json: {id:'hud'}});
+      });
+      await page.goto(url + '/#ready/' + preset.id);
+      const prompt = page.locator('.game-center'), readout = page.locator('[data-beat-readout]');
+      const opacity = async (locator, value) => {
+        await locator.waitFor();
+        await locator.evaluate(async node => {
+          await Promise.all(node.getAnimations().map(animation => animation.finished));
+        });
+        assert.equal(await locator.evaluate(node => globalThis.getComputedStyle(node).opacity), String(value), String(locator));
+      };
+      const shot = name => page.screenshot({path: join(profile, 'hud-' + name + '.png')});
+      await button(page, 'Начать сессию').waitFor();
+      await opacity(prompt, 1);
+      await page.locator('.game-stage').click({position: {x: 2, y: 2}});
+      frame({phase:'edge_ready'});
+      await page.getByRole('heading', {name:'Ты уже на краю?'}).waitFor();
+      await readout.getByText('120 BPM').waitFor();
+      await readout.getByText('Предел 180 BPM').waitFor();
+      await opacity(readout, .6);
+      await opacity(prompt, .6);
+      await shot(touch ? 'touch' : 'idle');
+      if (touch) {
+        const clear = await page.locator('[data-stop-session]').evaluate(stop => {
+          const button = stop.getBoundingClientRect();
+          const clock = document.querySelector('.top-right').getBoundingClientRect();
+          return button.right <= clock.left || button.bottom <= clock.top;
+        });
+        assert.ok(clear, 'The clock must not cover the stop button');
+      }
+      const confirm = async input => {
+        const [reply] = await Promise.all([
+          page.waitForResponse(reply => reply.url() === url + '/api/live' && reply.request().method() === 'POST'),
+          input(),
+        ]);
+        assert.ok(reply.ok());
+      };
+      if (touch) {
+        const cdp = await page.context().newCDPSession(page);
+        for (const block of [readout, prompt]) {
+          const box = await block.boundingBox();
+          await cdp.send('Input.dispatchTouchEvent', {type:'touchStart',
+            touchPoints:[{x:box.x + 8, y:box.y + 8}]});
+          const element = await block.elementHandle();
+          await page.waitForFunction(node => globalThis.getComputedStyle(node).opacity === '1', element);
+          await cdp.send('Input.dispatchTouchEvent', {type:'touchEnd', touchPoints:[]});
+          await page.waitForFunction(node => globalThis.getComputedStyle(node).opacity === '0.6', element);
+        }
+        await cdp.detach();
+        await confirm(() => button(page, 'Да (Z)').tap());
+      } else {
+        assert.equal(await prompt.evaluate(node => globalThis.getComputedStyle(node).transitionDuration), '0.15s');
+        await readout.hover();
+        await opacity(readout, 1);
+        await opacity(prompt, .6);
+        await shot('tempo');
+        await prompt.hover();
+        await opacity(readout, .6);
+        await opacity(prompt, 1);
+        await shot('edge');
+        await page.mouse.move(0, 0);
+        await opacity(prompt, .6);
+        await page.locator('[data-primary]').focus();
+        await page.keyboard.press('Tab');
+        await opacity(prompt, 1);
+        await page.keyboard.press('Tab');
+        await opacity(readout, 1);
+        await opacity(prompt, .6);
+        await shot('focus');
+        await page.emulateMedia({reducedMotion:'reduce'});
+        await page.keyboard.press('Shift+Tab');
+        assert.equal(await prompt.evaluate(node => globalThis.getComputedStyle(node).transitionDuration), '0s');
+        await page.keyboard.press('Shift+Tab');
+        await confirm(() => page.keyboard.press('Enter'));
+        await page.mouse.move(0, 0);
+        frame({phase:'play', dialogue:{text:'Всё получается!'}});
+        await opacity(page.locator('[data-dialogue]'), 1);
+        await shot('dialogue');
+        for (const phase of ['full_active','ruin_active']) {
+          frame({phase, full_confirm_allowed:phase==='full_active', dialogue:{text:'Так держать!'}});
+          await page.getByRole('heading', {name:phase==='full_active' ? 'Давай, кончай' : 'Разрушь свой оргазм'}).waitFor();
+          await opacity(prompt, 1);
+          await opacity(prompt.locator('[data-cue]'), 1);
+          await opacity(prompt.locator('h1'), .6);
+          await opacity(prompt.locator('button'), .6);
+          await shot(phase);
+        }
+        frame({phase:'lube'});
+        await page.getByRole('heading', {name:'Нанеси смазку'}).waitFor();
+        await opacity(prompt, .6);
+        frame({phase:'question', question:'Продолжить игру?'});
+        await page.getByRole('heading', {name:'Продолжить игру?'}).waitFor();
+        await opacity(prompt, .6);
+        frame({phase:'paused'}, {control:false, available:true});
+        await button(page, 'Вернуть управление').waitFor();
+        await opacity(prompt, 1);
+        await opacity(readout, 1);
+        frame({phase:'paused'}, {civet_refill:'lost'});
+        await button(page, 'Переподключить Civet').waitFor();
+        await opacity(prompt, 1);
+        await opacity(readout, 1);
+        await shot('civet');
+        frame({phase:'edge_ready'});
+        await page.getByRole('heading', {name:'Ты уже на краю?'}).waitFor();
+        await page.locator('.game-stage').click({position: {x: 2, y: 2}});
+        await opacity(prompt, .6);
+        await opacity(readout, .6);
+        await socket.close({code:1011});
+        await page.getByText('Связь прервана. Переподключение…', {exact:true}).waitFor();
+        await opacity(prompt, 1);
+        await opacity(readout, 1);
+        assert.ok(await button(page, 'Да (Z)').isDisabled());
+        await shot('disconnected');
+      }
+      assert.deepEqual(actions, ['confirm_edge']);
+      assert.deepEqual(errors, []);
+    } finally { await page.close(); }
+  }
+  console.log('PASS Chrome: HUD opacity, focus, hover, keyboard and single tap, dialogue and recovery states.');
+}
+
 async function checkGame(page, url) {
   const prepareUrl = '**/api/telegram/prepare/**';
   let hold = true;
@@ -757,7 +903,7 @@ async function checkCloudHandy(page, url) {
     preset.media.photo_seconds = 25;
     assert.equal((await page.request.post(url + '/api/presets', { data: preset })).status(), 201);
     const cases = process.env.UX_CHECK === 'handy-cloud' ? {'handy-cloud': checkCloudHandy} :
-      {game: checkGame, navigation: checkNavigation, editor: checkEditor, handy: checkHandy};
+      {hud: checkHud, game: checkGame, navigation: checkNavigation, editor: checkEditor, handy: checkHandy};
     for (const [name, check] of Object.entries(cases)) {
       if (process.env.UX_CHECK && process.env.UX_CHECK !== name) continue;
       await page.setViewportSize({ width: 1280, height: 800 });

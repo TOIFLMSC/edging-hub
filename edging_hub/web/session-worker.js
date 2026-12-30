@@ -6,21 +6,33 @@ let wallEnd=-Infinity, lastRender=-Infinity, busy=false;
 const now=()=>performance.timeOrigin+performance.now();
 const ready=()=>now()<lease && Date.now()<wallEnd && now()<tokenEnd && now()-lastPulse<600 && visible && sound;
 self.reportErrorText=error=>{lastError=error;};
-self.cloudRequest=async(method,path,headers,body)=>{
+self.reportHandyDiagnostic=(operation,outcome,elapsed_ms,value)=>{
+  self.postMessage({diagnostic:{component:'handy',operation,outcome,elapsed_ms,value}});
+};
+self.cloudRequest=async(method,path,headers,body,timeout)=>{
   if(!path.startsWith('/') || path.includes('..')) throw Error('path');
   const motion=method==='PUT' && !['/hsp/stop','/hsp/flush'].includes(path);
-  if(motion && (!ready() || stopped)) throw Error('expired');
-  const timeout=path.startsWith('/hstp/')?4500:
-    ['/servertime','/slider/state','/slider/stroke','/hsp/setup'].includes(path)?2000:1000;
-  const response=await fetch('https://www.handyfeeling.com/api/handy-rest/v3'+path,{
-    method,headers:{...JSON.parse(headers),'Content-Type':'application/json'},
-    body:body||undefined,credentials:'omit',cache:'no-store',referrerPolicy:'no-referrer',
-    redirect:'error',signal:AbortSignal.timeout(timeout)
-  });
-  if(!response.ok) throw Error('cloud');
-  const text=await response.text();
-  if(text.length>=65536) throw Error('size');
-  return text;
+  if(motion || (running && path==='/settings/slider')){
+    timeout=Math.floor(Math.min(timeout,lease-now(),wallEnd-Date.now(),tokenEnd-now()));
+    if(!ready() || stopped || timeout<=0) return {failure:'expired'};
+  }
+  const signal=AbortSignal.timeout(timeout);
+  try{
+    const response=await fetch('https://www.handyfeeling.com/api/handy-rest/v3'+path,{
+      method,headers:{...JSON.parse(headers),'Content-Type':'application/json'},
+      body:body||undefined,credentials:'omit',cache:'no-store',referrerPolicy:'no-referrer',
+      redirect:'error',signal
+    });
+    if(response.status!==200){
+      const status=[401,403,429,502,503,504].includes(response.status)?response.status:'other';
+      return {failure:'http_'+status};
+    }
+    const payload=await response.text();
+    return payload.length>=65536?{failure:'size'}:{payload};
+  }catch(error){
+    if(signal.aborted) return {failure:'timeout'};
+    return {failure:error instanceof TypeError?'network':'transport'};
+  }
 };
 
 async function boot(username) {

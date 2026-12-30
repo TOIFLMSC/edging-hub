@@ -178,9 +178,17 @@ async function check() {
     await marks.waitFor({state:'hidden'});
     await page.evaluate(()=>globalThis.dispatchEvent(new globalThis.PageTransitionEvent('pageshow',{persisted:true})));
     const reclaim=button('Вернуть управление');
-    await Promise.race([marks.waitFor(),reclaim.waitFor()]);
-    if (await reclaim.isVisible()) await reclaim.click();
+    await marks.or(reclaim).first().waitFor();
+    if (await reclaim.isVisible()) {
+      // The returning owner can claim automatically between the visibility check and the click.
+      try { await reclaim.click({timeout:2000}); }
+      catch (error) {
+        if (error.name!=='TimeoutError' || !await marks.isVisible() || await reclaim.isVisible()) throw error;
+      }
+    }
     await marks.waitFor();
+    await reclaim.waitFor({state:'hidden'});
+    assert.equal((await (await page.request.get(url+'/api/live')).json()).id,game);
     await button('Завершить').click();
     const download=page.getByRole('link',{name:'Скачать JSONL'});
     await download.waitFor();

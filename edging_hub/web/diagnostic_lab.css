@@ -1,0 +1,14 @@
+.diagnostic-form {max-width:680px}
+.diagnostic-stage .lab-consent {display:flex;justify-content:center;margin:12px auto}
+.diagnostic-stage .lab-stop {border-color:#ec9c86;color:#ffd0bf;font-weight:650;min-height:44px}
+.diagnostic-stage:not([data-lab-civet]) [data-open-civet],
+.diagnostic-stage:not([data-lab-handy]) [data-open-handy],
+.diagnostic-stage [data-civet-service-label],.diagnostic-stage [data-civet-recording-label],
+.diagnostic-stage [data-repost],.diagnostic-stage .marker-controls,
+.diagnostic-stage [data-telegram-link],.diagnostic-stage [data-file] {display:none!important}
+.diagnostic-report {overflow:auto}
+.diagnostic-report table {border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+.diagnostic-report :is(th,td) {text-align:right;border-bottom:1px solid var(--line);padding:9px 6px}
+.diagnostic-report :is(th,td):first-child {text-align:left;overflow-wrap:anywhere}
+.diagnostic-report details {margin-top:18px}
+.diagnostic-report pre {white-space:pre-wrap;overflow-wrap:anywhere}

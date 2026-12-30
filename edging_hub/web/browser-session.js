@@ -6,6 +6,7 @@ function deadline(seconds,at,wall){
 }
 
 export function browserSession(remote,account,ticket,audio,civet,draw,notice,leave) {
+  const lab=account?.diagnostic;
   let worker,boot,serial=0,scope,handy,active=false,disposed=false,failed=false;
   let interval,flushing=false,pending=null,sequence=0,closing=false,abandon=false;
   let lastAck,finished,resolveFinish,problem='',sensor=false;
@@ -21,6 +22,7 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice,lea
     });
   }
   function terminate(){
+    lab?.cancel();
     clearInterval(interval);
     clearTimeout(shutdownTimer);
     worker?.terminate();
@@ -35,6 +37,7 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice,lea
   async function retire(message){
     if(retiring)return;
     retiring=failed=true;
+    lab?.cancel();
     problem=message;
     clearInterval(interval);
     if(!disposed)notice(message);
@@ -46,7 +49,10 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice,lea
     clearTimeout(timer);
     terminate();
     resolveFinish?.(false);
-    if(!disposed)leave(message+(quiet?'':' Проверьте остановку Handy.'));
+    if(!disposed){
+      if(lab)lab.end('interrupted',quiet);
+      else leave(message+(quiet?'':' Проверьте остановку Handy.'));
+    }
   }
   function pulse(){
     post({type:'pulse',visible:!disposed && !document.hidden,at:now(),sound:audio()});
@@ -62,7 +68,9 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice,lea
         else terminate();
       };
       worker.onmessage=({data})=>{
-        if(data.id){
+        if(data.diagnostic){
+          lab?.metric(data.diagnostic);
+        }else if(data.id){
           const call=waiting.get(data.id);
           waiting.delete(data.id);
           if(data.error)call?.reject(Error(data.error));
@@ -72,6 +80,7 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice,lea
             'Ошибка движка. Последние данные могли не сохраниться.');
         } else if (data.frame && !disposed && !retiring){
           const f=data.frame;
+          lab?.frame(f);
           f.browser_local=true;
           f.browser_network=now()-lastAck;
           f.storage_message=problem || (f.browser_network>4000?'Игра идёт локально · ждём сохранения на сервере':f.storage_message);
@@ -94,6 +103,15 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice,lea
             const interrupted=abandon;
             const {rows,events,...snapshot}=await request('snapshot');
             if(retiring || !scope)return;
+            if(lab){
+              lab.batch(rows.length,events.length);
+              rows.length=events.length=0;
+              delete snapshot.stroke;
+              if(snapshot.state){
+                const {id,phase,elapsed}=snapshot.state;
+                snapshot.state={id,phase,elapsed,counts:{}};
+              }
+            }
             // Large BLE backlogs must fit through the reverse proxy, including after a lost ACK.
             do{
               const batch={...snapshot,rows:rows.splice(0,100),events:events.splice(0,100)};
@@ -103,16 +121,17 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice,lea
           pending={...chunks.shift(),...scope,seq:++sequence,ticket:ticket()};
         }
         const at=now(), wall=Date.now();
-        const ack=await remote('browser/sync','POST',pending,undefined,AbortSignal.timeout(10000));
+        const ack=await remote('browser/sync','POST',pending,undefined,AbortSignal.timeout(lab?3000:10000));
         if(retiring || !scope)return;
         if(ack.seq!==pending.seq) throw Error('Неверный номер пакета');
+        lab?.ack(ack,now()-at);
         const unconfirmed=pending.unconfirmed;
         pending=null;
         if(ack.closed) {
           scope=null;
           terminate();
           resolveFinish(true);
-          if(unconfirmed && !disposed)window.alert('Облако не подтвердило остановку Handy. Проверьте устройство перед следующей игрой.');
+          if(unconfirmed && !disposed && !lab)window.alert('Облако не подтвердило остановку Handy. Проверьте устройство перед следующей игрой.');
           if(abandon) active=false;
           return;
         }
@@ -122,13 +141,14 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice,lea
       }while(chunks.length || (closing && scope && !abandon && now()-lastAck<2000));
     }catch(err){
       retryAt=now()+1000;
-      if(disposed || [401,403,409,413,422].includes(err.status)){
+      if(lab || disposed || [401,403,409,413,422].includes(err.status)){
         void retire('Сервер отклонил запись. Последние данные могли не сохраниться.');
       }else if(closing) notice('Ждём подтверждение сохранения. Оставьте вкладку открытой.');
     }finally{flushing=false;}
   }
   async function start(body){
     if(active || disposed)throw Error('Сессия уже запущена');
+    lab?.authorize(body);
     active=true;
     sequence=retryAt=0;
     abandon=closing=failed=false;
@@ -137,10 +157,13 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice,lea
     try{
       notice('Подготовка игры в браузере…');
       await warm();
-      if(disposed) throw Error('Запуск отменён');
+      if(disposed || retiring) throw Error('Запуск отменён');
+      if(lab)await lab.permit(body);
+      if(disposed || retiring || (lab && document.hidden))throw Error('Запуск отменён');
       const at=now(),wall=Date.now();
       const spec=await remote('browser/start','POST',body);
       if(disposed || retiring)throw Error('Запуск отменён');
+      if(lab && !spec.diagnostic)throw Error('Режим недоступен');
       scope={game:spec.game,access:spec.access};
       sensor=Boolean(spec.sensor);
       lastAck=at;
@@ -151,14 +174,33 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice,lea
         pulse();
         if(now()-lastAck>=1000) void flush();
       },100);
-      if(sensor) civet.handoff(bytes=>post({type:'sample',bytes,at:now()}),
-        ()=>post({type:'lost'}),()=>post({type:'attach'}));
+      if(sensor) civet.handoff(bytes=>{lab?.sample();post({type:'sample',bytes,at:now()});},
+        ()=>lab?void retire('Потеряна связь с Civet'):post({type:'lost'}),()=>post({type:'attach'}));
       await request('prepare');
-      if(disposed || document.hidden || failed) throw Error('Запуск отменён');
+      if(disposed || document.hidden || failed || (lab && !lab.current())) throw Error('Запуск отменён');
       pulse();
-      return await request('command',{body});
+      const result=await request('command',{body});
+      if(lab && !disposed && !retiring)lab.started(async()=>{
+        if(!scope || !spec.device || closing || retiring || disposed)return false;
+        const {lower,upper}=spec.device.stroke;
+        const step=Math.floor((upper-lower)/10);
+        if(!step)return false;
+        const stroke={lower:lower+step,upper:upper-step};
+        const result=await request('stroke',{stroke});
+        return result.stroke.lower===stroke.lower && result.stroke.upper===stroke.upper;
+      });
+      return result;
     }catch(err){
       if(retiring)throw err;
+      if(lab){
+        if(scope)void retire('Запуск диагностики прерван');
+        else {
+          active=false;
+          terminate();
+          if(!disposed)lab.end('rejected',true);
+        }
+        throw err;
+      }
       if(scope){
         notice(err.message);
         abandon=closing=true;
@@ -183,14 +225,17 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice,lea
       return result;
     }
     if(path==='live') {
+      if(lab && !['pause','handy_stop','stop_session'].includes(data.action))throw Error('Команда вне сценария');
       if(failed && data.action!=='stop_session') throw Error(problem);
       return request('command',{body:data});
     }
     if(path==='handy'){
+      if(lab && method==='PUT')throw Error('Ход задаётся только сценарием');
       if(method==='PUT') Object.assign(handy,await request('stroke',{stroke:data.stroke}));
       return handy;
     }
     if(path==='handy/cloud/reconnect'){
+      if(lab)throw Error('Повторное подключение требует нового запуска');
       handy.connection_id=await request('reconnect',{version:data.version});
       handy.ready=true;
       return handy;
@@ -204,7 +249,8 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice,lea
     if(path==='settings/audio') post({type:'volume',field:data.field,value:data.value});
     return remote(path,method,data,...args);
   }
-  return {get active(){return active;},api,warm,start,pulse,
+  lab?.onLoss(()=>{if(active && !disposed && !retiring)void retire('Диагностика остановлена');});
+  return {get active(){return active;},api,warm,start,pulse,diagnostic:lab?.metric,
     revoked(){return retire('Доступ к аккаунту отозван. Последние данные могли не сохраниться.');},
     finish(){
       closing=true;
@@ -214,6 +260,7 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice,lea
     hide(){post({type:'halt'});},
     dispose(){
       disposed=true;
+      if(lab && scope){void retire('Диагностика остановлена');return;}
       if(retiring)return;
       if(!scope) terminate();
       else {

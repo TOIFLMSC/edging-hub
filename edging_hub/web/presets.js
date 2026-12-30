@@ -21,8 +21,9 @@ const serializeAuth=action=>navigator.locks ? navigator.locks.request('edging-hu
 const expiredNotice='Сеанс завершён. Войдите снова.';
 const span = pair => pair[0] === pair[1] ? String(pair[0]) : pair.join('–');
 
-async function request(path, method='GET', data, revision, signal, username) {
+async function request(path, method='GET', data, revision, signal, username, permit) {
   const headers = {};
+  if (permit && (path==='browser/start' || path==='browser/sync')) headers['X-Diagnostic-Lab']=permit;
   if (data) headers['Content-Type']='application/json';
   if (revision) headers['If-Match']=String(revision);
   if (username) headers['X-Edging-Hub-Account']=username;
@@ -75,14 +76,14 @@ function loginPage(setupRequired, notice) {
   }});
 }
 
-async function profileRequest(session,path,method,data,revision,signal) {
+async function profileRequest(session,path,method,data,revision,signal,permit) {
   const ownSignal=session.controller.signal;
   ownSignal.throwIfAborted();
   try {
     const requestSignal=signal ? AbortSignal.any([signal,ownSignal]) : ownSignal;
     const send=()=>{
       requestSignal.throwIfAborted();
-      return request(path,method,data,revision,requestSignal,session.account?.username);
+      return request(path,method,data,revision,requestSignal,session.account?.username,permit);
     };
     const result=await (path==='auth/password' ? serializeAuth(send) : send());
     ownSignal.throwIfAborted();
@@ -207,7 +208,7 @@ function page(title, route='library') {
   window.scrollTo(0,0);
 }
 
-const views=new Set(['library','launch','editor','ready','history','result','settings','account','users']);
+const views=new Set(['library','launch','editor','ready','history','result','settings','account','users','diagnostic']);
 function routeFromLocation() {
   const [view,id]=location.hash.slice(1).split('/');
   return views.has(view) ? {view,id} : {view:'library'};
@@ -268,6 +269,9 @@ function library(items,active,message='') {
   page('Генераторы');
   const create = markFocus(button('Создать генератор',()=>navigate({view:'editor',id:'new'}),true),'create');
   heading('Генераторы',items.length ? create : null);
+  if (active.diagnostics && profile.account?.admin) {
+    main.append(actions(button('Диагностика Stage',()=>navigate({view:'diagnostic'}))));
+  }
   const running=items.find(item=>item.id===active.preset);
   if (running) {
     const finish=button('Завершить сессию',async()=>{
@@ -530,6 +534,17 @@ function settingsPage() {
 }
 async function loadView({view,id},message,result) {
   const {api,account}=profile;
+  if (view==='diagnostic') {
+    if (!account?.admin) return null;
+    const session=profile;
+    const status=await api('diagnostic');
+    const {openLab}=await import('./diagnostic_lab.js');
+    return ()=>{
+      page('Диагностика Stage','diagnostic');
+      closeGame=openLab(main,status,api,{username:account.username,check:()=>checkSession(session)},
+        ()=>navigate({view:'library'},{replace:true}),()=>navigate({view:'diagnostic'},{replace:true}));
+    };
+  }
   if (view==='account') {
     if (!account) return null;
     return ()=>{

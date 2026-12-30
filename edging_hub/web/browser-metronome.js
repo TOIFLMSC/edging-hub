@@ -119,6 +119,11 @@ export class BrowserMetronome {
     const eligible=new Map(ticks.filter(tick=>tick[2]).map(([id, when])=>[id,when]));
     for (const [id, entry] of this.pending) {
       if (entry.at<=current) {
+        // Record only clicks the audio clock has reached. A future click may be cancelled.
+        if (this.onBeat && !entry.reported) {
+          entry.reported=true;
+          this.onBeat(now+(entry.at-playhead)*1000);
+        }
         this.played=Math.max(this.played,id);
         if (entry.at+clickSeconds<=current) this.pending.delete(id);
       } else if (eligible.get(id)!==entry.when) {

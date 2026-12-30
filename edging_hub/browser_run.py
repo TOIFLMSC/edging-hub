@@ -19,11 +19,13 @@ from zipfile import ZIP_DEFLATED, ZipFile
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field, SecretStr
 
+from . import diagnostic_lab as lab
+from .diagnostic_metrics import Meter
 from .deployment import game_start
 from .handy import StrokeRange
 from .handy_cloud import HandyCloudError
 from .live import Command, GAME_UI_PROTOCOL
-from .presets import Preset
+from .presets import Media, Preset
 from .session import Session
 
 # A browser must stop writing well before an abandoned reservation can be reclaimed.
@@ -47,11 +49,11 @@ def engine_zip():
     return out.getvalue()
 
 
-def client_token(config, origin, key):
+def client_token(config, origin, key, ttl=TOKEN_SECONDS):
     # Only a temporary, device-restricted token leaves the server. Never log this URL.
     try:
         secret = json.loads(config.read_bytes())['authentication_key']
-        params = urlencode(dict(to=key, origin=origin, ttl=TOKEN_SECONDS))
+        params = urlencode(dict(to=key, origin=origin, ttl=ttl))
         with closing(HTTPSConnection('www.handyfeeling.com', timeout=8)) as client:
             client.request('GET', '/api/handy-rest/v3/auth/token/issue?'+params,
                            headers={'Authorization':'Bearer '+secret})
@@ -85,6 +87,8 @@ class Update(BaseModel):
 
 
 class Reservation:
+    diagnostic = False
+
     def __init__(self, live, key, state, plan, until, device):
         self.live, self.game, self.until, self.device = live, key, until, device
         self.locked = True
@@ -129,6 +133,73 @@ class Reservation:
         self.release()
 
 
+class DiagnosticReservation(Reservation):
+    """An in-memory cursor, with no database game or sensor recording to recover."""
+    diagnostic = True
+
+    def __init__(self, live, key, state, plan, device, permit, secret):
+        now = time.monotonic()
+        self.deadline = now + permit.body.ttl
+        self.lease = min(self.deadline, now + (12 if device else lab.LEASE_SECONDS))
+        self.permit = permit
+        self.ticket = permit.body.ticket
+        self.scenario = permit.body.scenario
+        self.peer = permit.peer
+        self.account = permit.account
+        self.meter = Meter()
+        self.capability = digest(SecretStr(secret))
+        self.seq = 0
+        self.retired = False
+        super().__init__(live, key, state, plan, self.lease, device)
+
+    def expire(self):
+        now = time.monotonic()
+        if not self.retired and (now >= self.lease or self.live.owner != self.ticket
+                or self.live.access_revoked or not lab.ticket_active(self.live, self.ticket)
+                or (self.peer and self.live.diagnostic_account() != self.account)):
+            self.retired = True
+            self.live.owner = None
+            self.live.access_revoked = True
+        # Allow the worker's bounded stop/readback window before a second controller.
+        if self.retired and (not self.device or now >= self.lease + 12):
+            self.release()
+
+    def sync(self, keys, update):
+        self.expire()
+        if self.retired or update.ticket != self.ticket or update.game != self.game:
+            raise HTTPException(409, "Диагностика завершена или вкладка сменилась")
+        if not secrets.compare_digest(self.capability, digest(update.access)):
+            raise HTTPException(403, "Нет доступа к этой сессии")
+        if update.seq == self.seq:
+            return self.ack()
+        if update.seq != self.seq + 1:
+            raise HTTPException(409, "Нарушен порядок синхронизации")
+        state = update.state or self.live.state
+        if (state.get("id") != self.game or not isinstance(state.get("phase"), str)
+                or not isinstance(state.get("elapsed"), (int, float))
+                or not isinstance(state.get("counts"), dict)):
+            raise HTTPException(422, "Ошибка состояния диагностики")
+        done = (update.abandon or state["phase"] == "finished") and not update.more and (
+            not self.device or update.quiet or update.unconfirmed)
+        if done:
+            if self.device and update.quiet and not update.unconfirmed:
+                keys.mark_motion(self.device, False)
+            elif self.device:
+                self.live.access_revoked = True
+            self.seq = update.seq
+            self.release()
+            return self.ack(closed=True)
+        self.seq = update.seq
+        self.live.state = {"phase": state["phase"], "id": self.game,
+                           "elapsed": state["elapsed"], "counts": {}}
+        self.lease = min(self.deadline, time.monotonic() + lab.LEASE_SECONDS)
+        return self.ack()
+
+    def ack(self, closed=False):
+        lease = 0 if closed else max(0, self.lease - time.monotonic())
+        return dict(seq=self.seq, closed=closed, lease=lease, metrics=self.meter.snapshot() if self.meter else {})
+
+
 def restore(live):
     with closing(live.store.connect()) as db, db:
         db.execute("""CREATE TABLE IF NOT EXISTS browser_game (
@@ -163,6 +234,8 @@ def write_sensor(db, run, update, closing_game):
 
 def synchronize(live, keys, update):
     run = live.browser_run
+    if run and run.diagnostic:
+        raise HTTPException(403, "Требуется разрешение диагностики")
     key = update.game
     now = time.time()
     if len(update.model_dump_json()) > 2_000_000:
@@ -228,6 +301,13 @@ def browser_router(live, keys, connecting, root, managed, origin):
 
     @routes.post('/start')
     async def start(cmd: Command, request: Request):
+        diagnostic = lab.HEADER in request.headers
+        if diagnostic:
+            permit = lab.consume(request, live, cmd, keys, connecting, origin, root)
+        else:
+            permit = None
+            if cmd.preset == "diagnostic" or getattr(live, "diagnostic_locked", lambda: False)():
+                raise HTTPException(409, "Стенд занят диагностикой")
         if not live.browser_available or cmd.action!='play' or cmd.ui_protocol!=GAME_UI_PROTOCOL:
             raise HTTPException(409,'Обновите вкладку игры')
         if cmd.ticket not in live.tickets or live.active() or live.browser_run or connecting.locked():
@@ -235,70 +315,120 @@ def browser_router(live, keys, connecting, root, managed, origin):
         if cmd.civet_mode=='service' and not (live.civet and cmd.civet_browser_link and live.store.settings().civet_recording):
             raise HTTPException(409,'Подключите Civet и включите запись')
         async with connecting:
-            cloud, device, access = live.handy_cloud, None, None
-            if cmd.handy:
-                if not keys or not cloud or not cloud.available:
-                    raise HTTPException(409,'Подключите Handy в настройках')
-                live.validate_handy_selection(cmd)
-                device = keys.selected()
-                if not device or device.id != cloud.device_id or device.stop_pending:
-                    raise HTTPException(409,'Проверьте выбранное устройство')
-                connection = keys.accounts.device_key(keys.account_id,device.id)
-                token = await asyncio.to_thread(client_token,config,origin or request.headers['origin'],connection)
-                if not request.scope.get('auth_active',lambda: True)() or cmd.ticket not in live.tickets:
-                    raise HTTPException(403,'Вкладка недоступна')
-                if keys.selected() != device or not cloud.available or cloud.armed:
-                    raise HTTPException(409,'Выбранное устройство изменилось')
-                live.validate_handy_selection(cmd)
-                access = dict(id=device.id,model=device.model,limit=device.max_bpm,key=connection,
-                              token=token,stroke=cloud.stroke.model_dump())
-            with game_start(root,managed):
-                if live.active() or live.browser_run:
-                    raise HTTPException(409,'Уже идёт сессия')
+            live.diagnostic_starting = diagnostic
+            try:
+                return await launch(cmd, request, permit)
+            finally:
+                live.diagnostic_starting = False
+
+    async def launch(cmd, request, permit):
+        cloud, device, access = live.handy_cloud, None, None
+        if cmd.handy:
+            if not keys or not cloud or not cloud.available:
+                raise HTTPException(409,'Подключите Handy в настройках')
+            live.validate_handy_selection(cmd)
+            device = keys.selected()
+            if not device or device.id != cloud.device_id or device.stop_pending:
+                raise HTTPException(409,'Проверьте выбранное устройство')
+            connection = keys.accounts.device_key(keys.account_id,device.id)
+            token = await asyncio.to_thread(client_token, config, origin or request.headers['origin'],
+                                            connection, permit.body.ttl + 30 if permit else TOKEN_SECONDS)
+            if not request.scope.get('auth_active',lambda: True)() or cmd.ticket not in live.tickets:
+                raise HTTPException(403,'Вкладка недоступна')
+            if keys.selected() != device or not cloud.available or cloud.armed:
+                raise HTTPException(409,'Выбранное устройство изменилось')
+            live.validate_handy_selection(cmd)
+            access = dict(id=device.id,model=device.model,limit=device.max_bpm,key=connection,
+                          token=token,stroke=cloud.stroke.model_dump())
+        with game_start(root,managed):
+            if live.active() or live.browser_run or getattr(live, "diagnostic_locked", lambda: False)():
+                raise HTTPException(409,'Уже идёт сессия')
+            settings = live.store.settings()
+            if permit:
+                if not lab.can_diagnose(request, keys, origin, root):
+                    raise HTTPException(403, "Вкладка недоступна")
+                if live.diagnostic_busy() or lab.unfinished(live):
+                    raise HTTPException(409, "Стенд занят")
+                permit.validate(live, cmd, origin, root)
+                # Long files must enter the queue, but not monopolize a 35-second navigation test.
+                media = Media(sources=["tg:diagnostic:0"] if permit.peer else [], video_limit=920,
+                              gif_mode="fixed", gif_seconds=5, video_mode="limited", video_seconds=5)
+                preset = Preset(name="Diagnostics Lab", warmup_enabled=False, patterns={"steady"}, media=media)
+                if permit.body.scenario == "tempo":
+                    preset.patterns = {"tempo"}
+                    preset.interval = (5, 5)
+                    preset.pattern_seconds["tempo"] = (6, 6)
+                revision, cap = 1, settings.max_bpm
+                settings.telegram_repost = None
+            else:
                 try:
                     preset, revision, cap = live.store.play_config(cmd.preset)
                 except KeyError:
                     raise HTTPException(404,'Генератор не найден') from None
-                if access:
-                    cap = min(cap,cloud.maximum_bpm)
-                seed, secret = secrets.randbits(52), secrets.token_urlsafe(32)
-                until = time.time()+RESERVE_SECONDS
-                class Start:
-                    def record_game(self, key, state, events, *, plan):
-                        with closing(live.store.connect()) as db, db:
-                            db.execute("INSERT INTO browser_game(game,capability,until,device) VALUES(?,?,?,?)",
-                                       (key,digest(SecretStr(secret)),until,device.id if device else None))
-                            db.execute("INSERT INTO games(id,plan,state) VALUES(?,?,?)",
-                                       (key,json.dumps(plan),json.dumps(state)))
-                            db.executemany("INSERT INTO game_events(game,data) VALUES(?,?)",
-                                           ((key,json.dumps(e)) for e in events))
+            if access:
+                cap = min(cap,cloud.maximum_bpm)
+            seed = 42 if permit else secrets.randbits(52)
+            secret = secrets.token_urlsafe(32)
+            until = time.time()+RESERVE_SECONDS
+            class Start:
+                def record_game(self, key, state, events, *, plan):
+                    if permit:
                         self.plan = plan
-                store = Start()
-                sensor = live.browser_civet_peer()
-                if bool(sensor) != bool(cmd.civet_browser_link) or (sensor and (
-                        sensor.closed or sensor.ticket != cmd.ticket or
-                        sensor.link_id != cmd.civet_browser_link.partition(':')[0])):
-                    raise HTTPException(409,'Переподключите Civet перед стартом')
-                if device:
-                    keys.mark_motion(device.id,True)
-                game = Session.start(preset,Random(seed),store=store,max_bpm=cap,preset_id=cmd.preset,
-                                     revision=revision,civet_mode=cmd.civet_mode)
-                state = game.public_state()
-                Reservation(live,game.id,state,store.plan,until,device.id if device else None)
-                live.owner = cmd.ticket
-                target = (live.repost_target.model_dump() | {'selection':live.repost_selection}
-                          if live.repost_target else None)
-                return dict(game=game.id,seed=seed,revision=revision,cap=cap,access=secret,lease=LEASE_SECONDS,
-                            preset=store.plan['preset'], settings=live.store.settings().model_dump(mode='json'),
-                            sensor=sensor.device.fingerprint if sensor else None,device=access,target=target,
-                            profiles=live.civet.calibration.active if sensor else {},
-                            audits=live.civet.calibration.audited_contexts if sensor else {},
-                            clearances=live.civet.calibration.motion_clearances if sensor else [],
-                            token_seconds=TOKEN_SECONDS)
+                        return
+                    with closing(live.store.connect()) as db, db:
+                        db.execute("INSERT INTO browser_game(game,capability,until,device) VALUES(?,?,?,?)",
+                                   (key,digest(SecretStr(secret)),until,device.id if device else None))
+                        db.execute("INSERT INTO games(id,plan,state) VALUES(?,?,?)",
+                                   (key,json.dumps(plan),json.dumps(state)))
+                        db.executemany("INSERT INTO game_events(game,data) VALUES(?,?)",
+                                       ((key,json.dumps(e)) for e in events))
+                    self.plan = plan
+            store = Start()
+            sensor = live.browser_civet_peer()
+            if bool(sensor) != bool(cmd.civet_browser_link) or (sensor and (
+                    sensor.closed or sensor.ticket != cmd.ticket or
+                    sensor.link_id != cmd.civet_browser_link.partition(':')[0])):
+                raise HTTPException(409,'Переподключите Civet перед стартом')
+            if permit and sensor:
+                link = live.browser_civet_link(cmd.ticket)
+                if not link or sensor.binding(link[1]) != cmd.civet_browser_link:
+                    raise HTTPException(409, "Нет свежего потока Civet")
+            if device:
+                keys.mark_motion(device.id,True)
+            game = Session.start(preset,Random(seed),store=store,max_bpm=cap,preset_id=cmd.preset,
+                                 revision=revision,civet_mode=cmd.civet_mode)
+            state = game.public_state()
+            device_id = device.id if device else None
+            if permit:
+                run = DiagnosticReservation(live, game.id, state, store.plan, device_id, permit, secret)
+                lease = run.lease - time.monotonic()
+            else:
+                Reservation(live, game.id, state, store.plan, until, device_id)
+                lease = LEASE_SECONDS
+                live.diagnostic_permit = None
+            live.owner = cmd.ticket
+            target = (live.repost_target.model_dump() | {'selection':live.repost_selection}
+                      if live.repost_target and not permit else None)
+            spec = dict(game=game.id,seed=seed,revision=revision,cap=cap,access=secret,lease=lease,
+                        preset=store.plan['preset'], settings=settings.model_dump(mode='json'),
+                        sensor=sensor.device.fingerprint if sensor else None,device=access,target=target,
+                        profiles=live.civet.calibration.active if sensor else {},
+                        audits=live.civet.calibration.audited_contexts if sensor else {},
+                        clearances=live.civet.calibration.motion_clearances if sensor else [],
+                        token_seconds=permit.body.ttl + 30 if permit else TOKEN_SECONDS)
+            if permit:
+                spec.update(diagnostic=True, ttl=permit.body.ttl)
+            return spec
 
     @routes.post('/sync')
-    async def sync(update: Update):
+    async def sync(update: Update, request: Request):
         try:
+            if lab.HEADER in request.headers:
+                run = live.browser_run
+                if (not run or not run.diagnostic or not run.permit.matches(request.headers[lab.HEADER])
+                        or not lab.can_diagnose(request, keys, origin, root)):
+                    raise HTTPException(403, "Нет доступа к диагностике")
+                return run.sync(keys, update)
             return synchronize(live,keys,update)
         except (ValueError,HandyCloudError) as exc:
             raise HTTPException(422,'Проверьте журнал и границы хода') from exc

@@ -10,7 +10,9 @@ from .civet.browser import BrowserConnection, BrowserHello, BrowserTransport
 from .civet.capture import CivetCapture
 from .civet.transport import Device
 from .handy import StrokeRange
-from .handy_cloud import CloudAPI, CloudHandy, HandyCloudError, HandyCloudUnconfirmed
+from .handy_cloud import (
+    CloudAPI, CloudHandy, HandyCloudError, HandyCloudTransportError, HandyCloudUnconfirmed,
+)
 from .live import Command, LiveGame
 from .presets import Preset, Settings
 
@@ -39,28 +41,105 @@ class Journal:
         return True
 
 
+def report_handy(operation, outcome, elapsed, value):
+    from js import reportHandyDiagnostic
+    reportHandyDiagnostic(operation, outcome, elapsed, value)
+
+
 class FetchCloud:
-    def __init__(self, credentials):
+    def __init__(self, credentials, control):
         self.headers = CloudAPI(credentials).headers
+        self.control = control
+        self.rtt = {}
+
+    def timeout_ms(self, path):
+        # Stop and its verification remain available after motion permission expires.
+        if self.control.stopping or path in {'/hsp/stop', '/hsp/flush'}:
+            return 1000
+        control = self.control
+        if path == '/hstp/clocksync?s=true':
+            timeout = 4.5
+        elif path in {'/servertime', '/slider/state', '/slider/stroke', '/hsp/setup'}:
+            timeout = 2.
+        elif path in {'/settings/slider', '/hsp/add', '/hsp/play'}:
+            timeout = max(1.2, .25 + 3 * self.rtt.get(path, 0.))
+        else:
+            timeout = 1.
+        if control.armed and (control.frame or control.recovering):
+            now = control.clock()
+            deadline = control.lease_until
+            if control.recovering:
+                deadline = min(deadline, control.recovery.deadline)
+            if control.frame:
+                deadline = min(deadline, control._write_end(control.frame, now))
+            stream = control.stream
+            if stream and stream.points:
+                deadline = min(deadline, stream.points[-1][0])
+                if path == '/settings/slider':
+                    # Leave a delivery window for the following write.
+                    deadline -= max(.18, min(.50, 1.5 * stream.rtt))
+            elif stream and stream.start_at is not None:
+                deadline = min(deadline, stream.start_at - control.ack_lead, stream.move_from)
+            timeout = min(timeout, deadline - now - .04)
+        return max(0, int(timeout * 1000))
+
+    @staticmethod
+    def check_failure(failure):
+        if failure in {'timeout', 'network'}:
+            raise HandyCloudTransportError("Handy Cloud не подтвердил запрос", outcome=failure)
+        if failure in {'http_401', 'http_403'}:
+            raise HandyCloudError('Handy Cloud отклонил ключ или права доступа', outcome=failure)
+        if failure == 'http_429':
+            raise HandyCloudError('Handy Cloud ограничил частоту запросов', outcome=failure)
+        if failure in {'http_502', 'http_503', 'http_504', 'size', 'transport'}:
+            raise HandyCloudUnconfirmed("Handy Cloud не подтвердил запрос", outcome=failure)
+        if failure == 'expired':
+            raise HandyCloudError('Истёк срок управления Handy', outcome=failure)
+        raise HandyCloudError('Неожиданный ответ Handy Cloud', outcome='http_other')
 
     async def request(self, method, path, body=None):
         from js import cloudRequest
-        sent = perf_counter()
+        sent = self.control.clock()
+        operation = path.partition('?')[0].strip('/').replace('/', '_')
+        outcome = 'cancelled'
         try:
-            raw = await cloudRequest(method, path, json.dumps(self.headers),
-                                     "" if body is None else json.dumps(body))
-            result = json.loads(raw)
-        except Exception:
-            raise HandyCloudUnconfirmed("Handy Cloud не подтвердил запрос") from None
-        return CloudAPI.decode(path, result, sent, perf_counter())
+            timeout = self.timeout_ms(path)
+            if timeout <= 0:
+                raise HandyCloudError('Истёк срок управления Handy', outcome='expired')
+            try:
+                reply = await cloudRequest(method, path, json.dumps(self.headers),
+                                           "" if body is None else json.dumps(body), timeout)
+            except Exception:
+                raise HandyCloudUnconfirmed("Handy Cloud не подтвердил запрос", outcome='transport') from None
+            if getattr(reply, 'failure', None):
+                self.check_failure(reply.failure)
+            try:
+                payload = json.loads(reply.payload)
+            except ValueError:
+                raise HandyCloudUnconfirmed("Handy Cloud не подтвердил запрос", outcome='json') from None
+            received = self.control.clock()
+            result = CloudAPI.decode(path, payload, sent, received)
+            duration = received - sent
+            self.rtt[path] = .75 * self.rtt.get(path, duration) + .25 * duration
+            outcome = 'ok'
+            return result
+        except HandyCloudError as exc:
+            outcome = exc.outcome
+            raise
+        finally:
+            self.control.report(operation, outcome, sent, round(self.control.buffer_left() * 1000))
 
 
 class Engine:
-    def __init__(self, spec, factory=FetchCloud):
+    def __init__(self, spec, factory=None):
         self.spec = spec
         self.store = Journal(spec)
         self.sensor = CivetCapture(Path('no-database'), BrowserTransport()) if spec.get('sensor') else None
-        self.cloud = CloudHandy(client_factory=factory) if spec.get('device') else None
+        self.cloud = None
+        if spec.get('device'):
+            self.cloud = CloudHandy(client_factory=factory or (lambda credentials: FetchCloud(credentials, self.cloud)))
+            if factory is None:
+                self.cloud.diagnostic = report_handy
         self.live = LiveGame(self.store, handy_cloud=self.cloud, civet=self.sensor)
         self.ticket = self.live.connect()
         self.motor = None

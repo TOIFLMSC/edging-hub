@@ -37,6 +37,25 @@ test('browser metronome schedules only audible beats and cancels pending sound o
   assert.equal(context.state,'closed');
 });
 
+test('the lab records reached audio beats once, excluding cancelled and silent beats',async()=>{
+  const {BrowserMetronome}=await import('../edging_hub/web/browser-metronome.js');
+  const ctx=new Context(), player=new BrowserMetronome(()=>ctx);
+  const clicks=[];
+  player.onBeat=ms=>clicks.push(Math.round(ms));
+  await player.arm();
+  const ticks=[[1,5.01,true],[2,5.02,false],[3,5.04,true]];
+  player.update(ticks,5,1000);
+  assert.deepEqual(clicks,[]);
+  ctx.currentTime+=.015;
+  player.update(ticks,5.015,1015);
+  player.update(ticks,5.015,1015);
+  player.silence();
+  ctx.currentTime+=1;
+  player.update([],6,2015);
+  assert.deepEqual(clicks,[1010]);
+  player.close();
+});
+
 test('browser metronome recovers interrupted audio without replaying the old schedule',async()=>{
   const {BrowserMetronome}=await import('../edging_hub/web/browser-metronome.js');
   const context=new Context();

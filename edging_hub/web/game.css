@@ -77,9 +77,18 @@
 .mixer label {display:grid;gap:3px;margin:8px 0;font-size:13px}
 .mixer input {min-width:0;width:100%}
 .beat-readout {position:absolute;left:50%;bottom:27px;transform:translateX(-50%);display:flex;align-items:baseline;
-  justify-content:center;gap:4px 12px;flex-wrap:wrap;width:max-content;max-width:calc(100% - 24px);text-align:center;font-size:13px;pointer-events:none}
+  justify-content:center;gap:4px 12px;flex-wrap:wrap;width:max-content;max-width:calc(100% - 24px);text-align:center;font-size:13px}
 .beat-readout strong {color:#f6d49a;white-space:nowrap}
 .beat-readout span:empty {display:none}
+.hud-fade {--hud-opacity:.6}
+.hud-fade:is([data-touching],:active,:focus-visible,:has(:focus-visible)) {--hud-opacity:1}
+@media (hover:hover) {.hud-fade:hover {--hud-opacity:1}}
+/* A cue shares its panel with the action. Keep the cue and its backdrop at full strength. */
+.hud-fade:not(:has(> [data-cue]:not([hidden]))),
+.hud-fade:has(> [data-cue]:not([hidden])) > :is(h1,[data-primary]) {
+  opacity:var(--hud-opacity);
+  @media (prefers-reduced-motion:no-preference) {transition:opacity 150ms ease-out}
+}
 .beat-track {position:absolute;bottom:0;width:100%;height:28px;background:linear-gradient(transparent,#111c);overflow:hidden;pointer-events:none}
 .beat-track::before {content:'';position:absolute;inset:15px 0 auto;border-top:1px solid #c2c7b66b}
 .beats i {position:absolute;top:10px;left:-4px;width:8px;height:10px;border-radius:2px;background:#ecc384}
@@ -156,9 +165,9 @@
 .hud .civet-marks button {min-width:0;min-height:32px;padding:5px 6px;overflow-wrap:anywhere;font-size:13px}
 .civet-marks small {display:block;margin-bottom:3px;padding:0 4px;background:#171b1bed;border-radius:4px}
 @media (max-width:480px) {
-  .game-stage:has(.civet-marks:not([hidden])) .top-right {top:60px}
-  .game-stage:has(.civet-marks:not([hidden])) .screen-controls {gap:4px}
-  .game-stage:has(.civet-marks:not([hidden])) .screen-controls button {padding-inline:7px}
+  .game-stage:not([data-ready]) .top-right {top:66px}
+  .game-stage:not([data-ready]) .screen-controls {gap:4px}
+  .game-stage:not([data-ready]) .screen-controls button {padding-inline:7px}
 }
 @media (max-width:640px) {
   .game-stage:has(.civet-marks:not([hidden])) .civet-panel {
