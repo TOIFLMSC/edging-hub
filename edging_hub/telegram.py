@@ -16,7 +16,7 @@ from telethon import TelegramClient, errors, events, functions, types, utils
 
 from .dialog_catalog import DialogCatalog
 from .dialogs import DialogDirectory, can_publish
-from .telegram_errors import TelegramError
+from .telegram_errors import SourceUnavailable, TelegramError
 
 
 DELIVERY = {
@@ -140,12 +140,19 @@ def message_link(target, username, item):
 
 
 async def dialog_info(client, peer):
-    target = await client.get_input_entity(int(peer))
+    try:
+        target = await client.get_input_entity(int(peer))
+    except ValueError:
+        raise SourceUnavailable(404) from None
+    if target is None or isinstance(target, types.InputPeerEmpty):
+        raise SourceUnavailable(404)
     result = await client(functions.messages.GetPeerDialogsRequest([types.InputDialogPeer(target)]))
     entity = next((e for e in [*result.users, *result.chats] if utils.get_peer_id(e) == int(peer)), None)
     dialog = next((d for d in result.dialogs if utils.get_peer_id(d.peer) == int(peer)), None)
+    if isinstance(entity, (types.ChannelForbidden, types.ChatForbidden)):
+        raise SourceUnavailable()
     if not dialog or not isinstance(entity, (types.Channel, types.Chat, types.User)) or getattr(entity, "min", False):
-        raise TelegramError("Telegram не вернул данные источника.", 404)
+        raise SourceUnavailable(404)
     if getattr(entity, "monoforum", False):
         raise TelegramError("Личные сообщения канала пока не поддерживаются.", 409)
     forum = bool(getattr(entity, "forum", False) or getattr(entity, "bot_forum_view", False))
@@ -247,6 +254,16 @@ class Telegram:
             raise TelegramError("Сессия Telegram недоступна. Войдите снова.", 409) from None
         except (errors.RPCError, OSError, ValueError, sqlite3.Error):
             raise TelegramError("Не удалось выполнить операцию Telegram. Проверьте подключение и повторите.") from None
+
+    @contextmanager
+    def _source_rpc(self, client):
+        with self._rpc(client):
+            try:
+                yield
+            except (errors.ChannelPrivateError, errors.ChannelInvalidError, errors.ChannelBannedError,
+                    errors.ChatForbiddenError, errors.ChatInvalidError, errors.ChatIdInvalidError,
+                    errors.ChannelIdInvalidError, errors.PeerIdInvalidError):
+                raise SourceUnavailable() from None
 
     @staticmethod
     def _flood(seconds):
@@ -624,17 +641,17 @@ class Telegram:
         client, account = await self._pinned(expected_account)
         directory = self._catalog_directory or self._directory
         if directory and directory.client is client and directory.account == account and peer in directory.entities:
-            data = await directory.avatar(peer, self._rpc)
+            data = await directory.avatar(peer, self._source_rpc)
         else:
             # Older clients may have kept an avatar URL across a directory refresh or restart.
-            with self._rpc(client):
+            with self._source_rpc(client):
                 target, _, _, _ = await dialog_info(client, peer)
                 data = await client.download_profile_photo(target, file=bytes, download_big=True)
         return data if self._client is client and self._account == account else None
 
     async def boundary(self, peer, *, expected_account, item=None):
         client, _ = await self._pinned(expected_account)
-        with self._rpc(client):
+        with self._source_rpc(client):
             target, dialog, forum, _ = await dialog_info(client, peer)
             if item is not None and forum != (item.topic is not None):
                 raise TelegramError("Режим тем источника изменился. Обновите очередь.", 409)
@@ -646,7 +663,7 @@ class Telegram:
 
     async def messages(self, peer, after, *, expected_account):
         client, _ = await self._pinned(expected_account)
-        with self._rpc(client):
+        with self._source_rpc(client):
             target, _, forum, username = await dialog_info(client, peer)
             async for message in client.iter_messages(target, min_id=after, reverse=True):
                 item = metadata(message, forum)
@@ -654,7 +671,7 @@ class Telegram:
 
     async def download(self, peer, message_id, path, *, expected_account, expected_item: Media | None = None):
         client, _ = await self._pinned(expected_account)
-        with self._rpc(client):
+        with self._source_rpc(client):
             target, _, forum, _ = await dialog_info(client, peer)
             message = await client.get_messages(target, ids=message_id)
             item = metadata(message, forum) if message else None
@@ -679,7 +696,7 @@ class Telegram:
 
     async def attachment(self, peer, message_id, *, expected_account):
         client, _ = await self._pinned(expected_account)
-        with self._rpc(client):
+        with self._source_rpc(client):
             target, _, forum, username = await dialog_info(client, peer)
             message = await client.get_messages(target, ids=message_id)
             if message:
@@ -707,7 +724,8 @@ class Telegram:
         client, account = await self._pinned(expected_account)
         with self._rpc(client):
             channel = await self._publish_channel(client, destination)
-            source, _, forum, _ = await dialog_info(client, peer)
+            with self._source_rpc(client):
+                source, _, forum, _ = await dialog_info(client, peer)
             # Keep the Telegram random ID stable across retries after a lost response.
             digest = blake2b(f'{token}:{destination}'.encode(), digest_size=8).digest()
             request = functions.messages.ForwardMessagesRequest(
@@ -740,7 +758,7 @@ class Telegram:
 
     async def mark_read(self, peer, message_id, *, expected_account, topic=None):
         client, _ = await self._pinned(expected_account)
-        with self._rpc(client):
+        with self._source_rpc(client):
             target, _, forum, _ = await dialog_info(client, peer)
             if forum != (topic is not None):
                 raise TelegramError("Тема сохранённого прочтения не совпадает с режимом источника.", 409)

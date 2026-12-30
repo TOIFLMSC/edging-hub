@@ -40,7 +40,7 @@ class DialogDirectory:
 
     def describe(self, dialog):
         entity = dialog.entity
-        if getattr(entity, "monoforum", False):
+        if isinstance(entity, (types.ChannelForbidden, types.ChatForbidden)) or getattr(entity, "monoforum", False):
             return None
         peer = str(dialog.id)
         self.folder_dialogs[peer] = FolderDialog.from_dialog(dialog)
@@ -49,7 +49,7 @@ class DialogDirectory:
         if getattr(photo, "photo_id", None):
             self.entities[peer] = entity
             avatar = f"/api/telegram/avatar/{peer}?account={self.account}&photo={photo.photo_id}"
-        return {"id": peer, "title": dialog.name or peer, "avatar": avatar,
+        return {"id": peer, "title": getattr(dialog, "name", None) or peer, "avatar": avatar,
                 "kind": "user" if dialog.is_user else "group" if dialog.is_group else "channel",
                 "can_post": can_publish(entity)}
 

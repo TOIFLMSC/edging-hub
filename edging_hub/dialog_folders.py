@@ -27,13 +27,15 @@ class FolderDialog:
                 category = "bots"
             else:
                 category = "contacts" if entity.contact or entity.mutual_contact else "non_contacts"
-        elif isinstance(entity, (types.Channel, types.ChannelForbidden)):
+        elif isinstance(entity, types.Channel):
             category = "broadcasts" if entity.broadcast else "groups"
-        elif isinstance(entity, (types.Chat, types.ChatForbidden)):
+        elif isinstance(entity, types.Chat):
             category = "groups"
-        return cls(category, raw.folder_id == 1,
-                   bool(raw.unread_count or raw.unread_mark or raw.unread_mentions_count),
-                   bool(raw.unread_mentions_count), getattr(raw.notify_settings, "mute_until", None))
+        mentioned = bool(getattr(raw, "unread_mentions_count", 0))
+        unread = bool(getattr(raw, "unread_count", 0) or getattr(raw, "unread_mark", False) or mentioned)
+        notify = getattr(raw, "notify_settings", None)
+        return cls(category, getattr(raw, "folder_id", None) == 1, unread, mentioned,
+                   getattr(notify, "mute_until", None))
 
 
 @dataclass(frozen=True)
@@ -51,9 +53,9 @@ class DialogFolder:
     def from_filter(cls, rule, account):
         def ids(peers):
             return frozenset(account if isinstance(peer, types.InputPeerSelf) else str(utils.get_peer_id(peer))
-                             for peer in peers if not isinstance(peer, types.InputPeerEmpty))
+                             for peer in peers or () if not isinstance(peer, types.InputPeerEmpty))
 
-        return cls(str(rule.id), rule.title.text, ids([*rule.include_peers, *rule.pinned_peers]),
+        return cls(str(rule.id), rule.title.text, ids([*(rule.include_peers or ()), *(rule.pinned_peers or ())]),
                    ids(getattr(rule, "exclude_peers", [])),
                    frozenset(kind for kind in _CATEGORIES if getattr(rule, kind, False)),
                    bool(getattr(rule, "exclude_archived", False)), bool(getattr(rule, "exclude_read", False)),
@@ -83,7 +85,7 @@ class FolderRules:
         if any(folder.exclude_muted for folder in folders):
             for peer in _NOTIFY_PEERS:
                 settings = await client(functions.account.GetNotifySettingsRequest(peer()))
-                defaults[peer] = settings.mute_until
+                defaults[peer] = getattr(settings, "mute_until", None)
         return cls(folders, defaults)
 
     def describe(self):
