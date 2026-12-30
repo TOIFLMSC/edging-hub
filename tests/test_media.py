@@ -15,6 +15,7 @@ from edging_hub.prefetch import Prefetch, SkippedDownload
 from edging_hub.presets import Media as MediaSettings, Settings
 from edging_hub.store import Store
 from edging_hub.telegram import Media, TelegramError
+from edging_hub.telegram_errors import SourceUnavailable
 from telegram_fixture import ACCOUNT, CHAT, PEER, FakeTelegram, photo
 
 
@@ -853,5 +854,94 @@ def test_deferred_head_is_revalidated_without_having_to_download_it(tmp_path, ch
         assert buffer.select().item == (tg.data[PEER][0] if change == 'replaced' else following)
         assert not store.already_shown(ACCOUNT, PEER, big.id)
         assert all(call[0] == 'download' for call in tg.calls)
+
+    asyncio.run(verify())
+
+
+def test_full_plan_keeps_the_blocked_head_and_probes_other_sources(tmp_path):
+    class LostSource(FakeTelegram):
+        async def boundary(self, peer, **kwargs):
+            if peer == PEER:
+                raise TelegramError("Доступ к источнику потерян", 403)
+            return await super().boundary(peer, **kwargs)
+
+    async def verify():
+        tg, store = LostSource(), Store(tmp_path / "queue.db")
+        cache = MediaCache(tmp_path / "media", lambda: 100 * MIB)
+        buffer = Prefetch(tg, store, cache)
+        media = MediaSettings(sources=[f"tg:{ACCOUNT}:{peer}" for peer in (PEER, CHAT)])
+        buffer.prepare(ACCOUNT, "preset", media)
+        queue = buffer.queue
+        tg.data[PEER] = [photo(i) for i in range(11, 47)]
+        tg.data[CHAT] = [photo(1)]
+        queue.batch.extend((PEER, item) for item in tg.data[PEER])
+        queue.cursor[PEER] = 46
+        queue.save()
+        buffer.pump()
+        await asyncio.gather(*list(cache.tasks.values()))
+        offer = buffer.select()
+        assert offer.peer == PEER
+        with pytest.raises(TelegramError) as lost:
+            await queue.unread(offer.peer, offer.item)
+        buffer.defer(lost.value)
+        assert not buffer.status(launch=True)["playable"]
+        assert not store.pending_reads()
+        assert not store.already_shown(ACCOUNT, PEER, offer.item.id)
+        assert await buffer.probe_alternative(queue)
+        buffer.pump()
+        await asyncio.gather(*list(cache.tasks.values()))
+        assert buffer.select().peer == CHAT
+        assert queue.positions() == 36 and queue.cursor == {PEER: 45, CHAT: 1}
+        assert store.media_plan(queue.plan_key)["cursor"] == queue.cursor
+        assert (PEER, offer.item) in queue.batch
+        assert tg.calls.count(("download", PEER, offer.item.id)) == 1
+
+    asyncio.run(verify())
+
+
+def test_inaccessible_head_does_not_starve_other_deferred_validation(tmp_path):
+    class LostSource(FakeTelegram):
+        async def boundary(self, peer, **kwargs):
+            if peer == PEER:
+                raise TelegramError("Доступ к источнику потерян", 403)
+            return await super().boundary(peer, **kwargs)
+
+    async def verify():
+        tg, store = LostSource(), Store(tmp_path / "queue.db")
+        cache = MediaCache(tmp_path / "media", lambda: 100 * MIB)
+        buffer = Prefetch(tg, store, cache)
+        media = MediaSettings(sources=[f"tg:{ACCOUNT}:{peer}" for peer in (PEER, CHAT)])
+        buffer.prepare(ACCOUNT, "preset", media)
+        queue = buffer.queue
+        queue.batch.extend([(PEER, photo(12, 700)), (CHAT, photo(1))])
+        for peer, item in queue.batch:
+            buffer.recheck_at[buffer.file_key(peer, item)] = 0
+        await buffer.recheck_deferred(queue)
+        await buffer.recheck_deferred(queue)
+        assert list(queue.batch) == [(PEER, photo(12, 700))]
+        assert not store.pending_reads()
+        assert not store.already_shown(ACCOUNT, CHAT, 1)
+
+    asyncio.run(verify())
+
+
+def test_missing_source_is_not_retried_as_a_changed_attachment(tmp_path):
+    class LostSource(FakeTelegram):
+        async def download(self, peer, message, stream, **kwargs):
+            raise SourceUnavailable(404)
+
+        async def attachment(self, *args, **kwargs):
+            pytest.fail("A missing source cannot be revalidated by requesting the same peer again")
+
+    async def verify():
+        tg, store = LostSource(), Store(tmp_path / "queue.db")
+        cache = MediaCache(tmp_path / "media", lambda: 100 * MIB)
+        buffer = Prefetch(tg, store, cache)
+        buffer.prepare(ACCOUNT, "preset", MediaSettings(sources=[f"tg:{ACCOUNT}:{PEER}"]))
+        item = photo(12, 700)
+        buffer.queue.batch.append((PEER, item))
+        with pytest.raises(SourceUnavailable):
+            await buffer.download(buffer.queue, PEER, item)(BytesIO())
+        assert list(buffer.queue.batch) == [(PEER, item)]
 
     asyncio.run(verify())
