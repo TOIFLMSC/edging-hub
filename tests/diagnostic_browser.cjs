@@ -181,8 +181,11 @@ async function testConnectedLab(page,dir,libraryRequests) {
   await summary.waitFor({timeout:22000});
   assert.equal(await summary.locator('[data-diagnostic-report]').count(),1);
   assert.equal(cloud.paths.filter(path=>path==='/hsp/play').length,before);
-  await page.waitForFunction(async()=> (await (await fetch('/api/diagnostic')).json()).available,
-    null,{polling:1000,timeout:33000});
+  const deadline=Date.now()+33000;
+  while(!(await (await page.request.get(new URL('/api/diagnostic',page.url()).href)).json()).available){
+    assert.ok(Date.now()<deadline,'Queued run still owns the stand after exit');
+    await new Promise(resolve=>setTimeout(resolve,750));
+  }
   await button('Генераторы').click();
   console.log('Global Civet: one chooser, two runs, interruption, restore, disconnect and removal passed.');
 }
