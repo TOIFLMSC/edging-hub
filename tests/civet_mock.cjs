@@ -46,12 +46,12 @@ module.exports=()=>{
       }};
     },
   };
-  Object.defineProperty(navigator,'bluetooth',{value:{async requestDevice(options) {
+  Object.defineProperty(navigator,'bluetooth',{value:{async getDevices(){return [device];},async requestDevice(options) {
     if (!options.filters.some(filter=>filter.name==='47L124000')) throw Error('Missing Civet filter');
     choices++;
     return device;
   }},configurable:true});
-  globalThis.civetBluetoothFixture={writes,get choices(){return choices;},
+  globalThis.civetBluetoothFixture={writes,get choices(){return choices;},get connected(){return device.gatt.connected;},
     set(value){reading=value;}, stall(){stalled=true;},
     release(){stalled=false;for(const [ws,data] of pending.splice(0)) send.call(ws,data);},
     stopSamples:()=>clearInterval(timer),drop:()=>device.gatt.disconnect()};

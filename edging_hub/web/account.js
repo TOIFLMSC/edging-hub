@@ -198,7 +198,9 @@ export function accountPage(main, account, api, heading, logout) {
       return () => { message.textContent = 'Пароль изменён'; };
     });
   card.append(el('h2', account.username), el('p', account.admin ? 'Администратор' : 'Личный аккаунт'), change, message);
-  main.append(card, deviceCatalog(api, {button, actions, accountDialog, editDialog, field}));
+  const devices=deviceCatalog(api, {button, actions, accountDialog, editDialog, field});
+  main.append(card, devices);
+  return devices.dispose;
 }
 
 export function usersPage(main, accounts, api, heading) {

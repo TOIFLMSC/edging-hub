@@ -1,0 +1,63 @@
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const {runSeries}=require('../edging_hub/web/lab-series.js');
+
+const plan={items:['smoke','pause','smoke']};
+const complete={outcome:'complete',stop_confirmed:true};
+
+test('a repeated scenario follows the previous closure and fresh stand check',async()=>{
+  const events=[];
+  const reports=await runSeries(plan,async (scenario,index)=>{
+    events.push('start '+index);
+    return {report:{...complete,scenario},closed:new Promise(resolve=>setImmediate(()=>{
+      events.push('close '+index);
+      resolve();
+    }))};
+  },async next=>{
+    events.push('check '+next);
+    return true;
+  },new AbortController().signal);
+  assert.deepEqual(reports.map(report=>report.scenario),plan.items);
+  assert.deepEqual(events,['start 0','close 0','check pause','start 1','close 1','check smoke','start 2']);
+});
+
+test('a failed run, missing stop confirmation or rejected closure never advances',async()=>{
+  for(const outcome of ['stopped','interrupted','incomplete','rejected','complete']){
+    const report={outcome,stop_confirmed:outcome!=='complete'};
+    const reports=await runSeries(plan,()=>({report}),()=>true,new AbortController().signal);
+    assert.deepEqual(reports,[report]);
+  }
+  for(const closed of [false,Promise.reject(Error('socket lost'))]){
+    const reports=await runSeries(plan,()=>({report:complete,closed}),()=>true,new AbortController().signal);
+    assert.deepEqual(reports,[complete]);
+  }
+});
+
+test('a busy or unavailable stand stops the series before the next grant',async()=>{
+  for(const check of [()=>false,()=>{throw Error('unavailable');}]){
+    const reports=await runSeries(plan,()=>({report:complete}),check,new AbortController().signal);
+    assert.deepEqual(reports,[complete]);
+  }
+});
+
+test('the same deadline covers both the previous closure and the next check',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const wait=new Promise(()=>{});
+  for(const closed of [wait,undefined]){
+    const result=runSeries(plan,()=>({report:complete,closed}),()=>wait,new AbortController().signal);
+    await new Promise(resolve=>setImmediate(resolve));
+    t.mock.timers.tick(10000);
+    assert.deepEqual(await result,[complete]);
+  }
+});
+
+test('a hidden or disposed tab cancels a pending check and ignores late success',async()=>{
+  const controller=new AbortController();
+  const check=async (_,signal)=>{
+    controller.abort();
+    assert.equal(signal.aborted,true);
+    return true;
+  };
+  const reports=await runSeries(plan,()=>({report:complete}),check,controller.signal);
+  assert.deepEqual(reports,[complete]);
+});

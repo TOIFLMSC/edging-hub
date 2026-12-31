@@ -4,6 +4,7 @@ import {telegramPicker, readNotice} from './telegram-picker.js';
 import {telegramSettings} from './telegram-account.js';
 import {handyPanel} from './handy.js';
 import {civetJournal} from './civet-journal.js';
+import {civetDevice} from './civet-device.js';
 import {accountPage, showGateStatus, showSignIn, usersPage} from './account.js';
 
 const gate = document.querySelector('#account-gate');
@@ -47,6 +48,7 @@ function clearProfile(resetRoute = true) {
   shell.hidden=true;
   closeGame?.();
   closeGame=null;
+  civetDevice.setAccount(null);
   transition++;
   profile?.controller.abort();
   profile=null;
@@ -108,6 +110,14 @@ function openProfile(account, keepRoute = false) {
   const key=account ? crypto.getRandomValues(new Uint32Array(4)).join('.') : 'local';
   const session={account,controller,key,api:(...args)=>profileRequest(session,...args)};
   profile=session;
+  civetDevice.setAccount(account?.admin ? account : null);
+  if (civetDevice.remembered) {
+    session.restore=session.api('devices').then(({civet})=>{
+      if (profile!==session || civetDevice.state!=='disconnected') return;
+      if (!civet?.saved) civetDevice.forget();
+      else if (civet.enabled) return civetDevice.restore();
+    }).catch(()=>false);
+  }
   accountNav.hidden=!account;
   usersNav.hidden=!account?.admin;
   gate.hidden=true;
@@ -370,6 +380,15 @@ function preview(item) {
   const launch=markFocus(button('Перейти в игру',()=>navigate({view:'ready',id:item.id}),true),'play:'+item.id);
   const start=el('div',undefined,'launch-start');
   start.append(estimate,launch);
+  if (civetDevice.state==='connected') {
+    const label=el('label',undefined,'toggle');
+    const sensor=Object.assign(el('input'),{type:'checkbox',checked:true});
+    label.append(sensor,'Использовать Civet');
+    start.append(label);
+    launch.addEventListener('click',()=>{
+      if(profile)profile.civetChoice={preset:item.id,selected:sensor.checked};
+    });
+  }
   if (item.media.sources.length) {
     const notice=el('p',readNotice,'source-notice');
     notice.id='launch-read-notice';
@@ -426,6 +445,8 @@ function ready(item) {
   const session=profile;
   const {api}=session;
   const instance=transition;
+  const useCivet=session.civetChoice?.preset===item.id ? session.civetChoice.selected : civetDevice.state==='connected';
+  session.civetChoice=null;
   page('Перед стартом','ready');
   closeGame=openGame(main,item,api,()=>backTo({view:'launch',id:item.id}),async id=>{
     const result=await api('history/'+id);
@@ -435,7 +456,7 @@ function ready(item) {
   },(message,failed)=>{
     if (profile===session) notifyRepost(message,failed);
   },handy=>durationEstimate(api,item,handy),session.account && {
-    username:session.account.username,check:()=>checkSession(session)
+    username:session.account.username,check:()=>checkSession(session),useCivet
   });
 }
 function historyPage(games) {
@@ -534,6 +555,7 @@ function settingsPage() {
 }
 async function loadView({view,id},message,result) {
   const {api,account}=profile;
+  if (['account','launch','ready','diagnostic'].includes(view)) await profile.restore;
   if (view==='diagnostic') {
     if (!account?.admin) return null;
     const session=profile;
@@ -549,7 +571,7 @@ async function loadView({view,id},message,result) {
     if (!account) return null;
     return ()=>{
       page('Мой аккаунт','account');
-      accountPage(main,account,api,heading,logout);
+      closeGame=accountPage(main,account,api,heading,logout);
     };
   }
   if (view==='users') {

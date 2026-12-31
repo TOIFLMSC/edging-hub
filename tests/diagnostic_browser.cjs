@@ -7,6 +7,93 @@ const {createServer}=require('node:net');
 const {chromium}=require('playwright');
 const {runDiagnostic}=require('../tools/diagnostic_lab.cjs');
 
+async function testConnectedLab(page,dir) {
+  const button=name=>page.getByRole('button',{name,exact:true});
+  const tile=page.locator('[data-device="civet"]');
+  const state=()=>page.evaluate(()=>{
+    const {connected,choices,writes}=globalThis.civetBluetoothFixture;
+    return {connected,choices,starts:writes.filter(row=>row[0]===80 && row[2]===208).length};
+  });
+  const cloud=await require('./mock_handy_cloud.cjs')(page);
+  await button('Настройки').click();
+  await button('Открыть устройства').click();
+  await page.locator('[data-device]').filter({hasText:'Handy 2 Pro'}).click();
+  await button('Подключить Handy').click();
+  await page.locator('dialog[open]').waitFor({state:'detached'});
+  await page.locator('[data-device="add"]').click();
+  assert.equal(await button('Handy').isEnabled(),true);
+  await page.screenshot({path:join(dir,'picker.png')});
+  await button('Civet').click();
+  await tile.getByText('Подключён',{exact:true}).waitFor();
+  assert.deepEqual(await state(),{connected:true,choices:1,starts:0});
+  await button('Генераторы').click();
+  await button('Запустить').click();
+  const select=page.getByLabel('Использовать Civet');
+  await select.uncheck();
+  await button('Перейти в игру').click();
+  await page.locator('[data-primary]:enabled').waitFor();
+  assert.equal((await state()).starts,0);
+  await button('К карточке запуска').click();
+  await select.check();
+  await button('Перейти в игру').click();
+  await page.getByText('Civet · поток активен',{exact:true}).waitFor();
+  await button('К карточке запуска').click();
+  await button('Генераторы').click();
+  await button('Диагностика Stage').click();
+  await page.locator('[name=handy]').check();
+  assert.equal(await page.locator('[name=civet]').isChecked(),true);
+  await page.locator('[data-lab-add]').click();
+  await page.locator('[data-lab-add]').click();
+  await page.screenshot({path:join(dir,'suite.png')});
+  const arm=async()=>{
+    await page.locator('[data-lab-consent]').check();
+    await page.locator('[data-primary]').click();
+  };
+  await page.locator('[data-lab-prepare]').click();
+  await arm();
+  const summary=page.locator('[data-lab-summary]');
+  await summary.waitFor({timeout:55000});
+  const reports=await summary.locator('[data-diagnostic-report]').evaluateAll(nodes=>nodes.map(n=>JSON.parse(n.textContent)));
+  assert.equal(reports.length,2,JSON.stringify(reports));
+  for (const report of reports) {
+    assert.equal(report.outcome,'complete',JSON.stringify(report));
+    assert.ok(report.stop_confirmed && report.browser['civet.sample.ok'].count>8);
+  }
+  assert.equal(cloud.paths.filter(path=>path==='/hsp/play').length,2);
+  assert.equal(cloud.playing,false);
+  assert.deepEqual(await state(),{connected:true,choices:1,starts:3});
+  await page.locator('[data-lab-repeat]').click();
+  await arm();
+  await page.locator('[data-stop-session]').waitFor();
+  await page.waitForResponse(r=>r.url().endsWith('/api/browser/sync') && r.ok());
+  await page.evaluate(()=>globalThis.civetBluetoothFixture.drop());
+  await summary.waitFor({timeout:22000});
+  assert.equal(await summary.locator('[data-diagnostic-report]').count(),1);
+  assert.equal(cloud.playing,false);
+  assert.equal((await state()).connected,false);
+  await button('Аккаунт').click();
+  await tile.getByText('Связь потеряна').waitFor();
+  // A retired worker holds the server reservation through its Stop/readback window.
+  await tile.click();
+  await page.locator('[data-pair-civet]:enabled').waitFor({timeout:35000});
+  await button('Готово').click();
+  await page.reload();
+  await tile.getByText('Подключён',{exact:true}).waitFor();
+  assert.deepEqual(await state(),{connected:true,choices:0,starts:0});
+  await tile.click();
+  await button('Отключить Civet').click();
+  await tile.getByText('Не подключён').waitFor();
+  await page.reload();
+  await tile.getByText('Не подключён').waitFor();
+  assert.equal((await state()).connected,false);
+  await tile.click();
+  await button('Удалить устройство').click();
+  await button('Удалить').click();
+  await tile.waitFor({state:'detached'});
+  await button('Генераторы').click();
+  console.log('Global Civet: one chooser, two runs, interruption, restore, disconnect and removal passed.');
+}
+
 async function run(){
   mkdirSync('audit',{recursive:true});
   const dir=mkdtempSync(join(resolve('audit'),'lab-'));
@@ -51,6 +138,9 @@ async function run(){
     await page.locator('[name=username]').fill('admin');
     await page.locator('[name=password]').fill('synthetic diagnostic login');
     await page.getByRole('button',{name:'Войти',exact:true}).click();
+    await testConnectedLab(page,dir);
+    assert.equal(grants,3);
+    grants=0;
     await page.getByText('Диагностика Stage',{exact:true}).click();
     await page.evaluate(async()=>{
       const {telemetry}=await import('/diagnostic_lab.js');
@@ -144,6 +234,9 @@ async function run(){
     assert.equal(grants,6);
     assert.deepEqual(errors,[]);
     assert.deepEqual(libraryRequests,[]);
+  }catch(error){
+    if(browser?.contexts()[0]?.pages()[0])console.error((await browser.contexts()[0].pages()[0].locator('body').innerText()).slice(-800));
+    throw error;
   }finally{
     await browser?.close();
     server.stdin.end();

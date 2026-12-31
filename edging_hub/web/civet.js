@@ -251,6 +251,19 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account,u
   button.onclick=()=>show(panel.hidden);
   return {
     panel,
+    get streaming(){return bluetooth.local?.status==='streaming' && Boolean(bluetooth.expectedLink);},
+    async attach(){
+      if (!browserMode || !available || busy) return false;
+      busy=scan.disabled=true;
+      try {
+        if (!await bluetooth.connect({automatic:true})) return false;
+        const link=bluetooth.local;
+        const deadline=performance.now()+3500;
+        while (link && link===bluetooth.local && link.status!=='streaming' && performance.now()<deadline)
+          await new Promise(resolve=>setTimeout(resolve,60));
+        return Boolean(link && link===bluetooth.local && link.status==='streaming' && bluetooth.expectedLink);
+      } finally { busy=scan.disabled=false; }
+    },
     get localActive(){return Boolean(bluetooth.local?.active);},
     handoff:(...args)=>bluetooth.handoff(...args),
     reset:()=>bluetooth.reset(),

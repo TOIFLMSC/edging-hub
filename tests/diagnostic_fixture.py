@@ -5,13 +5,17 @@ from pathlib import Path
 import sys
 from threading import Thread
 
+from pydantic import SecretStr
 import uvicorn
 
-from edging_hub import account_app, diagnostic_lab, diagnostic_lab_media
+from edging_hub import account_app, browser_run, diagnostic_lab, diagnostic_lab_media
+from edging_hub.handy_cloud import CloudHandy
+from edging_hub.presets import Preset
 from edging_hub.accounts import Accounts
 from edging_hub.store import Store
 from edging_hub.telegram import Media
 from tests.telegram_fixture import FakeTelegram
+from tests.worker_fixture import Pro
 
 
 CHANNEL = '-1000000000111'
@@ -46,7 +50,11 @@ if __name__ == '__main__':
     diagnostic_lab.diagnostic_channel = diagnostic_lab_media.diagnostic_channel = lambda *_: CHANNEL
     telegram = LabTelegram()
     account_app.Telegram = lambda *args, **kwargs: telegram
-    app = account_app.create_account_app(accounts)
+    Store(accounts.profile_path(owner) / 'hub.sqlite3').save(Preset(name='Lab Preview'))
+    accounts.add_device(owner.id, 'fixture-device', 'H02_pro', select=True)
+    browser_run.client_token = lambda *_: 'fixture-token'
+    app = account_app.create_account_app(accounts, installation_key=SecretStr('fixture-application'),
+                                         cloud_factory=lambda: CloudHandy(client_factory=lambda _: Pro()))
 
     server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=port, log_level='warning'))
 

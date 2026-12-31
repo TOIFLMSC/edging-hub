@@ -65,12 +65,25 @@ class Store:
             db.execute("CREATE TABLE IF NOT EXISTS media_plans (id TEXT PRIMARY KEY, data TEXT NOT NULL)")
             db.execute("""CREATE TABLE IF NOT EXISTS civet_preferences (
                 id INTEGER PRIMARY KEY CHECK(id=1), recording INTEGER NOT NULL CHECK(recording IN (0,1)))""")
+            # An optional profile extension. Never persist the browser's Bluetooth identifier here.
+            db.execute("""CREATE TABLE IF NOT EXISTS civet_device (
+                id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL CHECK(enabled IN (0,1)))""")
             # Move the legacy preference without changing the settings JSON read by older builds.
             db.execute("""INSERT OR IGNORE INTO civet_preferences SELECT 1, json_extract(data, '$.civet_recording')
                 FROM settings WHERE json_type(data, '$.civet_recording') IN ('true','false')""")
             db.execute("""UPDATE settings SET data=json_remove(data, '$.civet_recording')
                 WHERE json_type(data, '$.civet_recording') IS NOT NULL""")
             db.execute("PRAGMA user_version=6")
+
+    def civet_device(self, *, enabled=None, remove=False):
+        with closing(self.connect()) as db, db:
+            if remove:
+                db.execute("DELETE FROM civet_device WHERE id=1")
+            elif enabled is not None:
+                db.execute("""INSERT INTO civet_device VALUES (1, ?)
+                    ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled""", (enabled,))
+            row = db.execute("SELECT enabled FROM civet_device WHERE id=1").fetchone()
+            return {"saved": row is not None, "enabled": bool(row and row[0])}
 
     def media_plan(self, key, value=None):
         with closing(self.connect()) as db, db:

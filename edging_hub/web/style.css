@@ -206,6 +206,12 @@ dd {margin:0}
 .device-tile span:last-child {color:var(--gold);min-height:1em;font-size:13px}
 .device-add {border-style:dashed;background:transparent}
 .device-add span {font-size:30px;color:var(--gold);line-height:1}
+.device-types {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(124px,100%),1fr));gap:10px;margin:16px 0}
+.device-types button {min-height:76px;font-weight:650}
+.device-types button small {font-weight:400;color:var(--muted)}
+.device-icon[data-model="Civet"] {width:36px;height:32px;border-radius:12px;background:#243c48;border-color:#9fd9f7}
+.device-icon[data-model="Civet"] i {inset:6px 7px 11px;height:auto;background:#141f24;border:1px solid #6397ae}
+.device-icon[data-model="Civet"] b {left:14px;top:22px;width:6px;height:6px;transform:none;background:#9fd9f7;border:0}
 .device-icon {position:relative;width:54px;height:26px;display:block;background:#2a403b;border:1px solid #81918b;
   border-radius:9px 10px 8px 8px}
 .device-icon[data-model='H02_pro'] {background:#22383c;border-color:#85a5aa;border-radius:5px 12px 7px 7px}

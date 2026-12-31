@@ -53,6 +53,11 @@ class AudioLevelRequest(BaseModel):
     value: Annotated[int, Field(strict=True, ge=0, le=100)]
 
 
+class CivetDeviceEdit(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    enabled: bool
+
+
 class HandyReconnectRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
     device: str | None = Field(default=None, min_length=1, max_length=32)
@@ -424,7 +429,24 @@ def create_app(path: Path, *, telegram=None, handy_output=None, handy_cloud=None
                 "limit_bpm": (handy_cloud.hardware_bpm if device.id == handy_cloud.device_id and live.handy_connected()
                               else None),
             } for device in accounts.devices(account_id)],
+                    "civet": store.civet_device() if live.civet_browser else None,
                     "application_configured": handy_keys.status()["application_configured"], "active": live.active()}
+
+        def require_civet_edit():
+            if not live.civet_browser:
+                raise HTTPException(403, "Civet недоступен в этом профиле")
+            if live.active() or live.browser_run is not None:
+                raise HTTPException(409, "Завершите игру перед сменой устройства")
+
+        @app.put("/api/devices/civet")
+        async def save_civet_device(edit: CivetDeviceEdit):
+            require_civet_edit()
+            return store.civet_device(enabled=edit.enabled)
+
+        @app.delete("/api/devices/civet")
+        async def remove_civet_device():
+            require_civet_edit()
+            return store.civet_device(remove=True)
 
         @app.post("/api/devices/handy")
         async def pair_device(request: Request):

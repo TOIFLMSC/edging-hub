@@ -1,4 +1,5 @@
 import {el, range} from './editor.js';
+import {civetDevice} from './civet-device.js';
 
 export function deviceName(model) {
   if (model === 'H01') return 'Handy 1';
@@ -21,7 +22,30 @@ export function deviceCatalog(api, {button, actions, accountDialog, editDialog, 
   const status = el('p', 'Загружаем устройства…', 'account-note');
   status.setAttribute('role', 'status');
   panel.append(el('h2', 'Устройства'), grid, status);
-  let state;
+  let state, sensorTile, pending=false;
+  const sensorState={connected:'Подключён',connecting:'Подключаем…',disconnected:'Не подключён',
+    error:'Не подключён',lost:'Связь потеряна'};
+  const feedback=el('small');
+  feedback.setAttribute('role','status');
+  let detail='';
+  function paintSensor() {
+    if (!sensorTile) return;
+    const connected=civetDevice.state==='connected';
+    sensorTile.classList.toggle('selected',connected);
+    sensorTile.querySelector('small').textContent=sensorState[civetDevice.state];
+    sensorTile.querySelector('span:last-child').textContent=connected?'Для игры':'Bluetooth';
+  }
+  const unsubscribe=civetDevice.subscribe(({message})=>{
+    detail=message;
+    paintSensor();
+  });
+  let watching, recheck, updateDialog;
+  panel.dispose=()=>{
+    clearTimeout(recheck);
+    unsubscribe();
+    watching?.();
+    if (pending && civetDevice.state==='connecting') civetDevice.disconnect();
+  };
 
   function caption(device) {
     const name = device.label || deviceName(device.model);
@@ -32,17 +56,111 @@ export function deviceCatalog(api, {button, actions, accountDialog, editDialog, 
   async function refresh(focus) {
     try {
       state = await api('devices');
+      if (!panel.isConnected) return;
       render();
+      updateDialog?.();
       if (focus) grid.querySelector(`[data-device="${focus}"]`)?.focus();
-      status.textContent = state.application_configured ? '' : 'Ключ приложения Handy не настроен на сервере';
+      status.textContent = state.application_configured || state.civet ? '' : 'Ключ приложения Handy не настроен на сервере';
+      if (state.active && state.civet) {
+        status.textContent='Устройства можно изменить после завершения игры и проверки остановки.';
+        clearTimeout(recheck);
+        recheck=setTimeout(()=>refresh(),5000);
+      }
     } catch (error) {
       status.textContent = error.message;
     }
   }
 
+  async function changeSensor(dialog,operation) {
+    if (pending || state.active) return;
+    pending=true;
+    const buttons=Array.from(dialog.querySelectorAll('button:enabled'));
+    buttons.forEach(b=>{b.disabled=true;});
+    const pairing=operation==='pair';
+    feedback.textContent=pairing?'Выберите Civet в окне Bluetooth…':'Сохраняем…';
+    let connected=false;
+    try {
+      if (pairing) {
+        connected=await civetDevice.connect();
+        if (!connected) throw Error(detail || 'Не удалось подключить Civet');
+      }
+      if (!dialog.isConnected) {
+        if (connected) civetDevice.disconnect();
+        return;
+      }
+      if (operation==='remove') {
+        await api('devices/civet','DELETE',{});
+        civetDevice.forget();
+      } else {
+        await api('devices/civet','PUT',{enabled:pairing});
+        if (!pairing) civetDevice.disconnect();
+      }
+      dialog.close();
+      await refresh(operation==='remove'?'add':'civet');
+    } catch (error) {
+      if (connected) civetDevice.disconnect();
+      feedback.textContent=error.message;
+      buttons.forEach(b=>{b.disabled=false;});
+      dialog.querySelector('[data-pair-civet]')?.focus();
+    } finally {
+      pending=false;
+    }
+  }
+
+  function openSensor() {
+    const dialog=accountDialog(panel,'DG-LAB Civet');
+    const connection=el('p');
+    const toggle=button('');
+    toggle.dataset.pairCivet='';
+    const remove=button('Удалить устройство'), done=button('Готово');
+    const watch=civetDevice.subscribe(({state:link,message})=>{
+      const online=link==='connected';
+      connection.textContent=online?'Подключён в этом браузере. Доступен для игр и диагностики.':
+        message || 'Включите режим сопряжения на Civet и выберите его в окне Bluetooth.';
+      toggle.textContent=online?'Отключить Civet':'Подключить Civet';
+      toggle.disabled=remove.disabled=state.active || pending || link==='connecting';
+    });
+    toggle.onclick=()=>changeSensor(dialog,civetDevice.state==='connected'?'disconnect':'pair');
+    remove.onclick=()=>{
+      const confirm=accountDialog(panel,'Удалить Civet?');
+      const yes=button('Удалить',true),no=button('Отмена');
+      yes.onclick=()=>{confirm.close();return changeSensor(dialog,'remove');};
+      no.onclick=()=>confirm.close();
+      confirm.append(el('p','Датчик отключится, его привязка к аккаунту будет удалена.'),actions(no,yes));
+      confirm.showModal();
+    };
+    done.onclick=()=>dialog.close();
+    feedback.textContent='';
+    dialog.append(connection,actions(toggle,remove,done),feedback);
+    dialog.oncancel=e=>{if(pending)e.preventDefault();};
+    watching=watch;
+    updateDialog=()=>{
+      toggle.disabled=remove.disabled=state.active || pending || civetDevice.state==='connecting';
+    };
+    dialog.addEventListener('close',()=>{
+      watch();
+      updateDialog=watching=null;
+    },{once:true});
+    dialog.showModal();
+  }
+
   function pickType() {
     const dialog = accountDialog(panel, 'Добавить устройство');
-    const handy = button('Handy', true);
+    const handy = button('Handy');
+    handy.disabled=!state.application_configured;
+    handy.setAttribute('aria-label','Handy');
+    handy.append(el('small',state.application_configured?'Ключ подключения':'Нет ключа приложения'));
+    const choices=el('div',undefined,'device-types');
+    choices.append(handy);
+    if (state.civet) {
+      const sensor=button('Civet');
+      sensor.dataset.pairCivet='';
+      sensor.setAttribute('aria-label','Civet');
+      sensor.append(el('small',state.civet.saved?'Уже добавлен':'Bluetooth'));
+      sensor.disabled=state.active || state.civet.saved;
+      sensor.onclick=()=>changeSensor(dialog,'pair');
+      choices.append(sensor);
+    }
     const cancel = button('Отмена');
     handy.onclick = () => {
       dialog.close();
@@ -58,7 +176,9 @@ export function deviceCatalog(api, {button, actions, accountDialog, editDialog, 
       });
     };
     cancel.onclick = () => dialog.close();
-    dialog.append(actions(handy, cancel));
+    dialog.oncancel=e=>{if(pending)e.preventDefault();};
+    feedback.textContent='';
+    dialog.append(choices, feedback, actions(cancel));
     dialog.showModal();
   }
 
@@ -222,7 +342,7 @@ export function deviceCatalog(api, {button, actions, accountDialog, editDialog, 
     const add = button('');
     add.className = 'device-tile device-add';
     add.dataset.device = 'add';
-    add.disabled = !state.application_configured;
+    add.disabled = !state.application_configured && !state.civet;
     add.append(el('span', '+'), el('strong', 'Добавить устройство'));
     add.onclick = pickType;
     const tiles = state.devices.map(device => {
@@ -237,6 +357,16 @@ export function deviceCatalog(api, {button, actions, accountDialog, editDialog, 
       tile.onclick = () => open(device);
       return tile;
     });
+    sensorTile=null;
+    if (state.civet?.saved) {
+      sensorTile=button('');
+      sensorTile.className='device-tile';
+      sensorTile.dataset.device='civet';
+      sensorTile.append(icon('Civet'),el('strong','DG-LAB Civet'),el('small'),el('span'));
+      sensorTile.onclick=openSensor;
+      paintSensor();
+      tiles.push(sensorTile);
+    }
     grid.replaceChildren(...tiles, add);
   }
 

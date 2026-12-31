@@ -4,6 +4,7 @@ import {GifPlayer} from './gif-player.js';
 import {BrowserMetronome, ServerClock} from './browser-metronome.js';
 import {handyPanel} from './handy.js';
 import {civetMotion,civetPanel} from './civet.js';
+import {civetDevice} from './civet-device.js';
 import {civetMarkers} from './civet-calibration.js';
 import {gameMotion} from './game-motion.js';
 import {browserSession} from './browser-session.js';
@@ -175,6 +176,7 @@ export function openGame(main, preset, remote, back, showResult, notifyRepost, g
     <p class="media-placeholder glass" data-media-placeholder role="status" hidden></p>
     <div class="game-center"><h1 tabindex="-1"></h1><p data-duration-estimate hidden>Считаем длительность…</p>
       <p data-handy-mode role="status" hidden></p>
+      <p data-civet-mode role="status" hidden></p>
       <p data-preparing role="status" hidden>Готовим первое медиа…</p>
       <p data-cue hidden></p><p data-refill-status role="status" hidden></p><button data-primary class="primary"></button>
       <label class="edge-auto" data-edge-auto hidden>
@@ -207,6 +209,38 @@ export function openGame(main, preset, remote, back, showResult, notifyRepost, g
   handy.form.hidden=true;
   stage.append(handy.form);
   const civet=civetPanel(api,q('[data-open-civet]'),()=>ticket,()=>gameId,handy.usesHandy,account,updateCivetMotion);
+  const lab=account?.diagnostic;
+  const useCivet=lab ? lab.selection.civet : account?.useCivet;
+  const civetMode=q('[data-civet-mode]');
+  let preparingDevices=false, preparedTicket, requireCivet=Boolean(useCivet && !lab);
+  async function prepareDevices(data) {
+    if ((!lab && !useCivet) || !ticket || !data.available || data.state || preparedTicket===ticket) return;
+    const owner=preparedTicket=ticket;
+    const current=()=>!disposed && !sleeping && ticket===owner && !state;
+    preparingDevices=primary.disabled=true;
+    try {
+      if (useCivet && (civetDevice.state==='connected' || requireCivet || lab?.selection.series)) {
+        requireCivet=true;
+        civetMode.hidden=false;
+        civetMode.textContent='Civet · ждём данные…';
+        if (!await civet.attach()) throw Error('Нет свежих данных Civet. Проверьте подключение датчика.');
+      }
+      if (lab) {
+        await handy.load();
+        if (lab.selection.handy && !handy.usesHandy()) throw Error('Подключите Handy в аккаунте.');
+      }
+      if (!current()) return;
+      preparingDevices=primary.disabled=false;
+      if (requireCivet) civetMode.textContent='Civet · поток активен';
+      lab?.ready();
+    } catch (err) {
+      if (!current()) return;
+      preparingDevices=primary.disabled=false;
+      if (requireCivet && !civet.streaming) civetMode.textContent='Civet · нет данных';
+      error.textContent=err.message;
+      if (lab?.selection.automatic) lab.fail();
+    }
+  }
   const serviceMarks=civetMarkers(api,()=>ticket,()=>gameId,at=>serverClock.inputEstimate(at));
   q('.bottom-left').append(serviceMarks);
   stage.append(civet.panel);
@@ -486,7 +520,8 @@ export function openGame(main, preset, remote, back, showResult, notifyRepost, g
       return true;
     } catch(err) {
       error.textContent=err.message;
-      if (action==='play' && !state && handy.expectsDevice()) showHandy(true);
+      if (action==='play' && !state && lab?.selection.automatic) lab.fail();
+      else if (action==='play' && !state && handy.expectsDevice()) showHandy(true);
       if (action==='pause') {pauseRequested=false;syncMedia();}
       return false;
     }
@@ -498,7 +533,12 @@ export function openGame(main, preset, remote, back, showResult, notifyRepost, g
   }
 
   async function startGame() {
-    if (startup || busy || !ticket || state) return;
+    if (startup || busy || !ticket || state || preparingDevices) return;
+    if (requireCivet && !civet.streaming) {
+      error.textContent='Нет свежих данных Civet. Переподключите датчик или измените выбор перед запуском.';
+      if (lab?.selection.automatic) lab.fail();
+      return;
+    }
     const startingAudio=sound.arm();
     const civetOptions=civet.startOptions();
     if (!preset.media.sources.length || !preset.media.formats.length)
@@ -696,6 +736,7 @@ export function openGame(main, preset, remote, back, showResult, notifyRepost, g
   function render(data) {
     if (disposed || ending) return;
     if(data.browser_busy){
+      if(lab && busy)return;
       primary.disabled=true;
       error.textContent='Игра уже открыта в другой вкладке. Дождитесь завершения сессии.';
       return;
@@ -720,6 +761,11 @@ export function openGame(main, preset, remote, back, showResult, notifyRepost, g
     if (handyButton.hidden && !handy.form.hidden) showHandy(false);
     civet.update(Boolean(data.civet_available && canConfigure && !data.civet_blind),Boolean(state),
       data.civet_browser,data.civet_browser_link,data);
+    civetMode.hidden=Boolean(state || !requireCivet);
+    if (!civetMode.hidden && !preparingDevices) {
+      const text=civet.streaming?'Civet · поток активен':'Civet · нет данных';
+      if (civetMode.textContent!==text) civetMode.textContent=text;
+    }
     serviceMarks.hidden=!data.civet_markers;
     const civetSample=data.civet_motion?.sample;
     const age=civetSample ? serverClock.frameAge(civetSample.received_ns/1e9,performance.now()) : null;
@@ -861,7 +907,7 @@ export function openGame(main, preset, remote, back, showResult, notifyRepost, g
       primary.textContent=!state?'Начать сессию':claim?'Вернуть управление':ruinConfirm?'Испорчен':lubeConfirm?'Нанес':
         fullConfirm?'Я кончил':edgeReady?'Да (Z)':'Продолжить';
       primary.hidden=!!state && !claim && (!(question || ready) || !data.control);
-      primary.disabled=!ticket || !!startup || (data.handy_waiting && !claim) || (edgeReady && !state.edge_confirm_allowed);
+      primary.disabled=!ticket || preparingDevices || !!startup || (data.handy_waiting && !claim) || (edgeReady && !state.edge_confirm_allowed);
       primary.onclick=event=>!state?startGame():command(claim?'claim':fullConfirm?'confirm_full':
         ruinConfirm?'confirm_ruin_active':lubeConfirm?'confirm_lube':
           edgeReady?'confirm_edge':'continue',undefined,event.timeStamp);
@@ -969,9 +1015,17 @@ export function openGame(main, preset, remote, back, showResult, notifyRepost, g
     syncMedia();
   }
   function dispose() {
+    if (disposed) return;
+    const closed=lab && socket && socket.readyState!==WebSocket.CLOSED ? new Promise(resolve=>{
+      const timeout=setTimeout(()=>resolve(false),4000);
+      socket.addEventListener('close',event=>{
+        clearTimeout(timeout);
+        resolve(event.wasClean);
+      },{once:true});
+    }) : true;
     local.dispose();
     disposed=true;
-    civet.close();
+    const released=civet.close();
     updateCivetMotion(null);
     civet.show(false);
     startup?.abort();
@@ -980,6 +1034,7 @@ export function openGame(main, preset, remote, back, showResult, notifyRepost, g
     document.removeEventListener('visibilitychange',visibilityChanged);
     document.removeEventListener('keydown',keydown);
     window.removeEventListener('pagehide',sleep); window.removeEventListener('pageshow',wake);
+    return Promise.all([closed,released]).then(results=>results.every(ok=>ok!==false));
   }
   function sleep() {
     if(local.active) local.hide();
@@ -1040,6 +1095,7 @@ export function openGame(main, preset, remote, back, showResult, notifyRepost, g
         error.textContent='';
       }
       render(data);
+      if (!data.browser_busy) void prepareDevices(data);
       // WebSocket delivery keeps a short audio queue filled while Chrome suspends drawing.
       if (document.visibilityState!=='visible') syncSound(performance.now(), soundFrameLifetime);
       if (!sound.ready || now-lastHeartbeat>=500) handyHeartbeat(now);
@@ -1047,6 +1103,10 @@ export function openGame(main, preset, remote, back, showResult, notifyRepost, g
     };
     connection.onclose=event=>{
       if (socket!==connection || disposed) return;
+      if (lab?.selection.series) {
+        lab.fail();
+        return;
+      }
       if(local.active){
         if(event.code===1008){
           void local.revoked();
@@ -1061,6 +1121,7 @@ export function openGame(main, preset, remote, back, showResult, notifyRepost, g
         beat={...beat,pattern:active.pattern,bpm:active.bpm,clock:trackMoving?trackClock:clock,next:null,moving:false};
       }
       ticket=null;
+      preparingDevices=false;
       civet.close();
       sound.silence();
       showHandy(false); handyButton.hidden=true;

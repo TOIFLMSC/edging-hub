@@ -1,24 +1,32 @@
 import {civetLocal} from './civet-local.js';
-
-const service='0000180c-0000-1000-8000-00805f9b34fb';
-const command='0000150a-0000-1000-8000-00805f9b34fb';
-const pressure='0000150b-0000-1000-8000-00805f9b34fb';
-const batteryService='0000180a-0000-1000-8000-00805f9b34fb';
-const batteryCharacteristic='00001500-0000-1000-8000-00805f9b34fb';
-
-async function readBattery(gatt) {
-  try {
-    const deviceInfo=await gatt.getPrimaryService(batteryService);
-    const characteristic=await deviceInfo.getCharacteristic(batteryCharacteristic);
-    const data=await characteristic.readValue();
-    if (data.byteLength===1 && data.getUint8(0)<=100) return data.getUint8(0);
-  } catch { /* Optional on some devices. */ }
-  return null;
-}
+import {selectCivet} from './civet-device.js';
 
 export function civetBluetooth(account,getTicket,changed) {
   let selected=null, link=null, expectedLink=null, generation=0;
-  let handover=null;
+  let handover=null, closing=Promise.resolve(true);
+
+  function closeSocket(current) {
+    if (current.closing) return current.closing;
+    const ws=current.socket;
+    ws.onmessage=ws.onopen=null;
+    if (ws.readyState===undefined || ws.readyState===WebSocket.CLOSED)
+      return Promise.resolve(true);
+    current.closing=new Promise(resolve=>{
+      const timeout=setTimeout(()=>done(false),3000);
+      function done(clean) {
+        clearTimeout(timeout);
+        ws.onclose=ws.onerror=null;
+        resolve(clean);
+      }
+      ws.onclose=event=>done(event?.wasClean!==false);
+      ws.onerror=()=>done(false);
+      try {
+        ws.close();
+        if (ws.readyState===WebSocket.CLOSED) done(true);
+      } catch { done(false); }
+    });
+    return current.closing;
+  }
 
   function disconnect(current,message) {
     if (!current || link!==current) return;
@@ -28,10 +36,8 @@ export function civetBluetooth(account,getTicket,changed) {
     changed();
     clearTimeout(current.timeout);
     clearInterval(current.heartbeat);
-    current.device.removeEventListener('gattserverdisconnected',current.onDrop);
-    current.pressure?.removeEventListener('characteristicvaluechanged',current.onPressure);
-    current.socket.close();
-    if (current.device.gatt.connected) current.device.gatt.disconnect();
+    current.lease.release();
+    closing=closeSocket(current);
     current.reject(Error(message ?? 'Связь с Civet прервана'));
   }
 
@@ -41,8 +47,7 @@ export function civetBluetooth(account,getTicket,changed) {
       handover={sink,lost,attach};
       link.lost=lost;
       link.local.setSink(sink);
-      link.socket.onclose=link.socket.onerror=link.socket.onmessage=null;
-      link.socket.close();
+      closeSocket(link);
     },
     get local(){return link?.local;},
     get expectedLink() {return expectedLink;},
@@ -53,51 +58,53 @@ export function civetBluetooth(account,getTicket,changed) {
       generation++;
       expectedLink=null;
       disconnect(link);
+      return closing;
     },
     reset(){
       handover=null;
-      this.close();
+      return this.close();
     },
-    async connect({reuse=false}={}) {
-      if (!navigator.bluetooth) throw Error('Откройте Edging Hub в Chrome с поддержкой Web Bluetooth');
+    async connect({reuse=false,automatic=false}={}) {
+      if (automatic && link) return true;
       const ticket=getTicket(), attempt=++generation;
       if (!ticket) throw Error('Подождите, пока игра восстановит соединение');
       disconnect(link);
-      const device=(reuse || handover) && selected ? selected : await navigator.bluetooth.requestDevice({
-        filters:[{services:[service]},{name:'47L124000'}],
-        optionalServices:[service,batteryService],
-      });
+      const connection=await selectCivet(account,(reuse || handover) ? selected : null,automatic);
+      if (!connection) return false;
       if (attempt!==generation || ticket!==getTicket()) throw Error('Вкладка уже отключилась от игры');
+      const {device}=connection;
       selected=device;
       const scheme=location.protocol==='https:'?'wss:':'ws:';
       const url=scheme+'//'+location.host+'/api/civet/ws';
       const ws=handover?{bufferedAmount:0,close(){}}:
         account ? new WebSocket(url,'edging-hub.'+account.username) : new WebSocket(url);
       await new Promise((resolve,reject)=>{
-        const current={socket:ws,device,reject,local:civetLocal(ws,changed)};
+        const current={socket:ws,reject,local:civetLocal(ws,changed)};
+        if (handover) current.closing=closing;
+        const dropped=()=>disconnect(current);
+        try {
+          current.lease=connection.claim(dropped);
+        } catch (error) {
+          ws.close();
+          reject(error);
+          return;
+        }
         link=current;
         current.timeout=setTimeout(()=>disconnect(current,'Civet не подтвердил подключение'),18000);
         const live=()=>link===current && (current.lost || ws.readyState===WebSocket.OPEN);
-        const dropped=()=>disconnect(current);
-        current.onDrop=dropped;
-        device.addEventListener('gattserverdisconnected',dropped);
-        ws.onclose=dropped;
-        ws.onerror=dropped;
+        ws.onclose=event=>{
+          current.closing=Promise.resolve(event?.wasClean!==false);
+          dropped();
+        };
+        ws.onerror=()=>{
+          current.closing=Promise.resolve(false);
+          ws.onclose=ws.onerror=null;
+          ws.close();
+          dropped();
+        };
         ws.onopen=()=>ws.send(JSON.stringify({ticket,device:device.id,timing:true,local:true}));
 
-        async function openGatt() {
-          const gatt=await device.gatt.connect();
-          if (!live()) {
-            if (link?.device!==device) gatt.disconnect();
-            return null;
-          }
-          const civet=await gatt.getPrimaryService(service);
-          current.writer=await civet.getCharacteristic(command);
-          if (!current.writer.properties.writeWithoutResponse && !current.writer.properties.write)
-            throw Error('Civet не поддерживает запись команд');
-          const notifications=await civet.getCharacteristic(pressure);
-          if (!live()) return null;
-          current.pressure=notifications;
+        function openGatt() {
           // During a local game notifications go straight to the worker.
           const indicator=document.querySelector('[data-civet-motion]');
           let tick=performance.now(), lag=0;
@@ -107,17 +114,14 @@ export function civetBluetooth(account,getTicket,changed) {
             tick=now;
             changed();
           },100);
-          current.onPressure=event=>{
+          return current.lease.start(event=>{
             const now=performance.now();
             if (!live()) return;
             const visible=indicator && !indicator.hidden;
             current.local.push(event.target.value,now,Math.max(lag,now-tick-100),(document.hidden?1:0) |
               (visible ? (indicator.classList.contains('fresh') ? 4 : 2) : 0));
             lag=0;
-          };
-          notifications.addEventListener('characteristicvaluechanged',current.onPressure);
-          await notifications.startNotifications();
-          return readBattery(gatt);
+          });
         }
         if(handover){
           current.lost=handover.lost;
@@ -126,8 +130,7 @@ export function civetBluetooth(account,getTicket,changed) {
             if(!live())return;
             const value=new Uint8Array(17);
             value.set([0x50,1,0xd0]);
-            if(current.writer.properties.writeWithoutResponse)await current.writer.writeValueWithoutResponse(value);
-            else await current.writer.writeValueWithResponse(value);
+            await current.lease.write(value);
             if(!live())return;
             handover.attach();
             expectedLink='local:0';
@@ -153,9 +156,7 @@ export function civetBluetooth(account,getTicket,changed) {
               } else {
                 const value=Uint8Array.from(frame.data);
                 if (value[0]===0x66) current.local.clear();
-                if (current.writer.properties.writeWithoutResponse)
-                  await current.writer.writeValueWithoutResponse(value);
-                else await current.writer.writeValueWithResponse(value);
+                await current.lease.write(value);
               }
               if (live()) ws.send(JSON.stringify(reply));
             } catch (error) {
@@ -164,6 +165,7 @@ export function civetBluetooth(account,getTicket,changed) {
           }
         };
       });
+      return true;
     },
   };
 }
