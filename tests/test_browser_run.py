@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sqlite3
 import sys
 from contextlib import closing
 from random import Random
@@ -24,6 +25,34 @@ def start(client, live, ticket):
         'ticket':ticket, 'action':'play', 'preset':live.store.list()[0]['id'],
         'command_id':'one', 'ui_protocol':5,
     })
+
+
+@pytest.mark.parametrize("kinds,reason,abandon,expected", [
+    (["pressure"], "finished", False, "complete"),
+    (["pressure", "signal_loss", "pressure"], "finished", False, "complete"),
+    (["manual"], "finished", False, "incomplete"),
+    (["pressure", "queue_overflow", "pressure"], "finished", False, "incomplete"),
+    (["pressure"], "interrupted", False, "incomplete"),
+    (["pressure"], "finished", True, "incomplete"),
+])
+def test_browser_recording_checks_previous_batches(kinds, reason, abandon, expected):
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript("""
+            ATTACH DATABASE ':memory:' AS sensor;
+            CREATE TABLE sensor.recording(game_id, uid, mode, source, started_ns, ended_ns, status, reason);
+            CREATE TABLE sensor.event(id INTEGER PRIMARY KEY, game_id, data);
+        """)
+        run = SimpleNamespace(mode="service")
+        update = SimpleNamespace(game="current", rows=[], abandon=abandon)
+        for i, kind in enumerate(kinds):
+            row = {"kind": kind, "received_ns": i}
+            if kind in ("queue_overflow", "signal_loss"):
+                row.update(kind="gap", reason=kind)
+            update.rows.append(row)
+        browser_run.write_sensor(db, run, update, False)
+        update.rows = [{"kind": "recording_end", "received_ns": len(kinds), "reason": reason}]
+        browser_run.write_sensor(db, run, update, True)
+        assert db.execute("SELECT status FROM sensor.recording").fetchone()[0] == expected
 
 
 def test_retries_ordering_exclusive_restart_and_journal(tmp_path):

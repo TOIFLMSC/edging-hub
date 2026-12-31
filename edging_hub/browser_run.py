@@ -227,7 +227,18 @@ def write_sensor(db, run, update, closing_game):
         last = db.execute("SELECT data FROM sensor.event WHERE game_id=? ORDER BY id DESC LIMIT 1",(key,)).fetchone()
         if last:
             row = json.loads(last[0])
-            complete = row.get('kind') == 'recording_end' and not update.abandon
+            # Match CivetRecordings.finish even if the final batch contains only recording_end.
+            # Ordinary BLE gaps are allowed. Queue overflow signifies lost journal entries.
+            complete = (row.get('kind') == 'recording_end' and not update.abandon
+                        and row.get('reason', 'interrupted') != 'interrupted'
+                        and db.execute("""
+                            SELECT EXISTS(SELECT 1 FROM sensor.event
+                                          WHERE game_id=? AND json_extract(data, '$.kind')='pressure')
+                               AND NOT EXISTS(SELECT 1 FROM sensor.event
+                                              WHERE game_id=? AND data LIKE '%queue_overflow%'
+                                                AND json_extract(data, '$.kind')='gap'
+                                                AND json_extract(data, '$.reason')='queue_overflow')
+                        """, (key, key)).fetchone()[0])
             db.execute("UPDATE sensor.recording SET status=?,ended_ns=?,reason=? WHERE game_id=?",
                        ('complete' if complete else 'incomplete', row['received_ns'],row.get('reason','interrupted'),key))
 
