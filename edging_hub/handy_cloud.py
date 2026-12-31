@@ -3,6 +3,7 @@
 import asyncio
 from bisect import bisect_left, bisect_right
 from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 import sys
 if sys.platform != 'emscripten':
@@ -50,6 +51,7 @@ WORKER_FAILED = 'Ошибка контроллера Handy. Перезапуст
 FRAME_EXPIRED = 'Handy потерял актуальную шкалу метронома. Подключите устройство заново'
 MAX_CLOCK_MS = 2**53 - 1
 log = logging.getLogger(__name__)
+profile_source = ContextVar('profile_source', default='setup')
 
 
 class HandyCloudError(Exception):
@@ -573,8 +575,12 @@ class CloudHandy:
         raise HandyCloudError('Остановите Handy и повторите подключение')
 
     @staticmethod
-    async def read_pro_slider(client):
-        settings = await client.request('GET', '/settings/slider')
+    async def read_pro_slider(client, source='setup'):
+        token = profile_source.set(source)
+        try:
+            settings = await client.request('GET', '/settings/slider')
+        finally:
+            profile_source.reset(token)
         values = tuple(settings.get(name) for name in ('x_max_speed', 'x_limit_start', 'x_limit_stop'))
         if any(type(value) not in (int, float) or not isfinite(value) for value in values):
             return None
@@ -794,11 +800,13 @@ class CloudHandy:
         pro_settings = self.pro_slider
         try:
             observed = await self._read_native_stroke(self.client)
-            recent_check = (periodic and stream.profile_checked_at is not None
-                            and self.clock() - stream.profile_checked_at < .80)
+            # The writer owns an in-flight read and validates its result before
+            # sending anything. Keep the independent hardware stroke check above.
+            recent_check = periodic and (self.profile_read is not None or (
+                stream.profile_checked_at is not None and self.clock() - stream.profile_checked_at < .80))
             if (observed == self.native_stroke and self.stream is stream and self.valid(stream.generation)
                     and self.device_version and self.device_version[1] in HANDY_PRO_MODELS and not recent_check):
-                pro_settings = await self.read_pro_slider(self.client)
+                pro_settings = await self.read_pro_slider(self.client, 'watch')
         except HandyCloudUnavailable as exc:
             if self.stream is stream and self.valid(stream.generation) and self._begin_recovery(exc):
                 return
@@ -1261,7 +1269,7 @@ class CloudHandy:
 
     async def _profile_for_write(self, stream, buffered_until):
         try:
-            return await self.read_pro_slider(self.client)
+            return await self.read_pro_slider(self.client, 'write' if stream is not None else 'setup')
         except HandyCloudUnavailable as exc:
             # One transport retry for this read only, inside the original deadline.
             # Never retry an explicit device error, a write or an ambiguous Play.
@@ -1273,7 +1281,7 @@ class CloudHandy:
                 raise
             log.warning('Handy retrying profile GET buffer_left_ms=%.0f', (buffered_until - now) * 1000)
             self.report('profile_retry', exc.outcome, value=round((buffered_until - now) * 1000))
-            return await self.read_pro_slider(self.client)
+            return await self.read_pro_slider(self.client, 'write')
 
     async def _send(self, initial=None):
         stream = self.stream
@@ -1305,8 +1313,8 @@ class CloudHandy:
                 return
             if pro_slider != self.pro_slider:
                 raise HandyCloudError('Параметры привода Handy изменились. Подключите его заново')
-            stream.profile_checked_at = profile_started
-            stream.profile_rtt = self.clock() - profile_started
+            stream.profile_checked_at = self.clock()
+            stream.profile_rtt = stream.profile_checked_at - profile_started
             if buffered_until is not None and self.clock() >= buffered_until:
                 raise HandyCloudUnavailable('Handy исчерпал буфер движения', outcome='buffer_empty')
         frame = self.frame
@@ -1442,7 +1450,10 @@ class CloudHandy:
         # Pull the next refill forward on a slow link while retaining the finite horizon.
         delay = stream.profile_rtt + stream.rtt
         interval = max(.20, WRITE_INTERVAL - .5 * max(0., delay - .15))
-        self.next_write = now + interval
+        # Start the GET ahead of the next write on a slow link. Never extend
+        # the confirmed horizon or reuse a previous profile for a write.
+        advance = min(.10, stream.profile_rtt / 2)
+        self.next_write = now + max(.20, interval - advance)
         self.report('buffer', 'confirmed', now, round(self.buffer_left() * 1000))
         if self.valid(stream.generation):
             self.message = 'Handy следует за метрономом'
@@ -1506,9 +1517,18 @@ class CloudHandy:
             while not self.closed.is_set():
                 if watcher.done():
                     watcher.result()
+                previous = self.stream.points if self.stream else None
                 await self.step()
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(self.closed.wait(), .05)
+                wait = .05
+                if self.stream and self.stream.points and self.stream.points is not previous:
+                    # An ACK may have consumed the whole refill interval. Only
+                    # skip the idle wait after progress, never spin at a cutoff.
+                    wait = min(wait, self.next_write - self.clock())
+                if wait <= 0:
+                    await asyncio.sleep(0)
+                else:
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(self.closed.wait(), wait)
         except Exception:
             log.exception('Handy controller stopped unexpectedly')
             self.closed.set()

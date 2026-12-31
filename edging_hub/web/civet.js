@@ -258,7 +258,8 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account,u
       try {
         if (!await bluetooth.connect({automatic:true})) return false;
         const link=bluetooth.local;
-        const deadline=performance.now()+3500;
+        account?.diagnostic?.stage('civet_samples');
+        const deadline=performance.now()+(account?.diagnostic?5000:3500);
         while (link && link===bluetooth.local && link.status!=='streaming' && performance.now()<deadline)
           await new Promise(resolve=>setTimeout(resolve,60));
         return Boolean(link && link===bluetooth.local && link.status==='streaming' && bluetooth.expectedLink);

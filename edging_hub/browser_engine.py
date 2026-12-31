@@ -11,7 +11,7 @@ from .civet.capture import CivetCapture
 from .civet.transport import Device
 from .handy import StrokeRange
 from .handy_cloud import (
-    CloudAPI, CloudHandy, HandyCloudError, HandyCloudTransportError, HandyCloudUnconfirmed,
+    CloudAPI, CloudHandy, HandyCloudError, HandyCloudTransportError, HandyCloudUnconfirmed, profile_source,
 )
 from .live import Command, LiveGame
 from .presets import Preset, Settings
@@ -75,7 +75,7 @@ class FetchCloud:
             stream = control.stream
             if stream and stream.points:
                 deadline = min(deadline, stream.points[-1][0])
-                if path == '/settings/slider':
+                if path == '/settings/slider' and profile_source.get() != 'watch':
                     # Leave a delivery window for the following write.
                     deadline -= max(.18, min(.50, 1.5 * stream.rtt))
             elif stream and stream.start_at is not None:
@@ -102,6 +102,8 @@ class FetchCloud:
         sent = self.control.clock()
         operation = path.partition('?')[0].strip('/').replace('/', '_')
         outcome = 'cancelled'
+        budget = 0
+        source = profile_source.get()
         try:
             timeout = self.timeout_ms(path)
             if timeout <= 0:
@@ -111,6 +113,7 @@ class FetchCloud:
                                            "" if body is None else json.dumps(body), timeout)
             except Exception:
                 raise HandyCloudUnconfirmed("Handy Cloud не подтвердил запрос", outcome='transport') from None
+            budget = getattr(reply, 'budget', timeout)
             if getattr(reply, 'failure', None):
                 self.check_failure(reply.failure)
             try:
@@ -127,6 +130,8 @@ class FetchCloud:
             outcome = exc.outcome
             raise
         finally:
+            if path == '/settings/slider':
+                self.control.report('profile_' + source, outcome, sent, budget)
             self.control.report(operation, outcome, sent, round(self.control.buffer_left() * 1000))
 
 

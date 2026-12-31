@@ -7,8 +7,8 @@ from statistics import median
 import time
 
 
-def position(image, axis, diameter):
-    """Locate a dark marker on a light sleeve inside the specified section of the frame."""
+def position(image, axis, diameter, *, carriage=False):
+    """Track one dark marker or one bright carriage along the given axis."""
     import cv2
     import numpy as np
 
@@ -24,6 +24,21 @@ def position(image, axis, diameter):
     strip = cv2.warpAffine(image, transform, (width+2*pad, 2*pad),
                            flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
     gray = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY)
+    if carriage:
+        # White tape or an unmarked sleeve. Use both edges across the central
+        # strip. Reject glare, occlusion and multiple plausible targets.
+        band = gray[pad-diameter//4:pad+diameter//4]
+        line = np.median(band, axis=0)
+        background, white = np.percentile(line, [25, 95])
+        if white - background < 40:
+            return None
+        bright = line > (background + white) / 2
+        edges = np.flatnonzero(np.diff(np.r_[False, bright, False])).reshape(-1, 2)
+        centers = [(a+b-1)/2 for a,b in edges if .60*diameter <= b-a <= 1.55*diameter
+                   and pad-diameter*.4 <= (a+b-1)/2 <= pad+width+diameter*.4]
+        if len(centers) == 1:
+            return round((centers[0]-pad)/span*100, 2)
+        return None
     dark = cv2.threshold(gray, 100, 255, cv2.THRESH_BINARY_INV)[1]
     _, _, boxes, centers = cv2.connectedComponentsWithStats(dark)
     candidates = []
@@ -39,12 +54,13 @@ def position(image, axis, diameter):
     return candidates[0] if len(candidates) == 1 else None
 
 
-def capture(camera, seconds, axis, diameter):
+def capture(camera, seconds, axis, diameter, *, carriage=False):
     import cv2
 
     if not 0 < seconds <= 180 or camera < 0:
         raise ValueError("Choose a local camera and a duration up to 180 seconds")
-    cam = cv2.VideoCapture(camera)
+    import sys
+    cam = cv2.VideoCapture(camera, cv2.CAP_DSHOW if sys.platform == 'win32' and carriage else cv2.CAP_ANY)
     try:
         if not cam.isOpened():
             raise RuntimeError("Camera unavailable")
@@ -53,13 +69,14 @@ def capture(camera, seconds, axis, diameter):
         wall = time.time_ns()/1e6
         samples = []
         while time.monotonic()-start < seconds:
-            ok, frame = cam.read()
+            grabbed = cam.grab()
             at = wall + (time.monotonic()-start)*1000
+            ok, frame = cam.retrieve() if grabbed else (False, None)
             if not ok:
                 raise RuntimeError("Frame unavailable")
             if any(n < 0 or n >= limit for n, limit in zip(axis, [frame.shape[1],frame.shape[0]]*2)):
                 raise ValueError("Axis outside frame")
-            samples.append([round(at, 1), position(frame, axis, diameter)])
+            samples.append([round(at, 1), position(frame, axis, diameter, carriage=carriage)])
         return samples
     finally:
         cam.release()
@@ -128,6 +145,54 @@ def compare(samples, beats):
     return report
 
 
+def compare_step(samples, report, step=None):
+    """Use only frames overlapping this step. Never bridge gaps between scenarios."""
+    if 'reports' not in report:
+        if step is not None:
+            raise ValueError("Step requires a series")
+        return compare(samples, report['beats_ms'])
+    if step is None or not 1 <= step <= len(report['reports']):
+        raise ValueError("Select a recorded step (1-based)")
+    entry = report['reports'][step-1]
+    beats = entry['beats_ms']
+    result = dict(scenario=entry['scenario'], usable=False)
+    if len(beats) < 5:
+        return result
+    window = [(t,p) for t,p in samples if beats[0] <= t <= beats[-1]]
+    if len(window) < 6:
+        return result
+    # Mixed tempi and frames arriving in bursts must not yield one
+    # misleading offset. Report stable segments independently.
+    sections = []
+    first = 0
+    for i in range(1,len(beats)):
+        initial = beats[first+1]-beats[first]
+        if abs(beats[i]-beats[i-1]-initial) <= initial*.15:
+            continue
+        sections.append(beats[first:i])
+        first = i-1
+    sections.append(beats[first:])
+    result['segments'] = []
+    for ticks in sections:
+        if len(ticks)<5:
+            continue
+        segment = [(t,p) for t,p in window if ticks[0]<=t<=ticks[-1]]
+        if len(segment)<6:
+            continue
+        gaps = [b[0]-a[0] for a,b in zip(segment,segment[1:])]
+        period = (ticks[-1]-ticks[0])/(len(ticks)-1)
+        if min(gaps)<=0 or max(gaps)>min(period/3,2.5*median(gaps)):
+            row = dict(usable=False, irregular_frames=True)
+        else:
+            row = compare(segment,ticks)
+            if row.get('unmatched_beats') or row.get('unmatched_reversals'):
+                row['usable'] = False
+        row['expected_bpm'] = round(60000/period,2)
+        result['segments'].append(row)
+    result['usable'] = len(sections)==1 and any(row['usable'] for row in result['segments'])
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     command = parser.add_subparsers(required=True,dest="mode")
@@ -136,19 +201,21 @@ def main():
     record.add_argument("--axis", type=int, nargs=4, required=True, metavar=("X0","Y0","X1","Y1"))
     record.add_argument("--diameter", type=int, required=True)
     record.add_argument("--seconds", type=int, required=True)
+    record.add_argument("--carriage", action="store_true", help="Track a bright sleeve on a dark background")
     record.add_argument("samples", type=Path)
     verify = command.add_parser("compare")
     verify.add_argument("samples", type=Path)
     verify.add_argument("report", type=Path)
+    verify.add_argument("--step", type=int)
     args = parser.parse_args()
     if args.mode=="capture":
         with args.samples.open("x", encoding="utf8") as f:
-            samples = capture(args.camera, args.seconds, args.axis, args.diameter)
+            samples = capture(args.camera, args.seconds, args.axis, args.diameter, carriage=args.carriage)
             json.dump(samples, f)
             print("Tracked", sum(p is not None for _, p in samples), "of", len(samples))
     else:
-        print(json.dumps(compare(json.loads(args.samples.read_text(encoding="utf8")),
-                                 json.loads(args.report.read_text(encoding="utf8"))["beats_ms"])))
+        print(json.dumps(compare_step(json.loads(args.samples.read_text(encoding="utf8")),
+                                      json.loads(args.report.read_text(encoding="utf8")), args.step)))
 
 
 if __name__ == "__main__":

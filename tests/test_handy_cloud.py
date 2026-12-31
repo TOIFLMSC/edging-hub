@@ -424,6 +424,31 @@ def test_late_add_ack_cannot_extend_the_old_buffer(stale):
     asyncio.run(run())
 
 
+def test_periodic_check_does_not_race_a_slow_pro_refill():
+    async def run():
+        now, remote, cloud = await prepare(ProMockCloud())
+        await cloud.step()
+        now[0] += .98
+        cloud.heartbeat()
+        cloud.sync(sample(now[0]))
+        remote.hold_profile_read()
+        pending = asyncio.create_task(cloud.step())
+        await asyncio.wait_for(remote.profile_read_started.wait(), 1)
+        native_calls = len(remote.calls)
+        try:
+            await asyncio.wait_for(cloud.check_active_stroke(periodic=True), .25)
+            assert len(remote.calls) == native_calls + 1 and remote.calls[-1][1] == '/slider/stroke'
+            assert not pending.done()
+            remote.settings['x_max_speed'] = 800
+        finally:
+            remote.release_profile_read.set()
+            await pending
+        assert cloud.faulted and not remote.playing
+        assert not any(path == '/hsp/add' for _, path, _ in remote.calls)
+
+    asyncio.run(run())
+
+
 def test_periodic_stroke_check_skips_only_a_recent_profile_measurement():
     async def run():
         now, remote, cloud = await prepare(ProMockCloud())
@@ -754,6 +779,37 @@ def test_cloud_replaces_the_end_of_an_ongoing_stroke_without_a_second_upper_stop
                 assert position == pytest.approx(start + (10 - start) * (time - cutover) / (falling_until - cutover))
         plays = [body for _, path, body in remote.calls if path == '/hsp/play']
         assert len(plays) == 2 and plays[-1]['add']['flush']
+
+    asyncio.run(run())
+
+
+def test_delayed_pro_read_rebuilds_acceleration_from_current_frame_and_range():
+    async def run():
+        now, remote, cloud = await prepare(ProMockCloud())
+        meter = Metronome()
+        meter.update('steady', 37, 'play', now[0])
+        cloud.sync(meter.motion_frame(now[0], lookahead=HORIZON))
+        await cloud.step()
+        original = cloud.stream
+        epoch = original.epoch
+        now[0] += .4
+        cloud.heartbeat()
+        cloud.sync(meter.motion_frame(now[0], lookahead=HORIZON))
+        remote.hold_profile_read()
+        task = asyncio.create_task(cloud.step())
+        await asyncio.wait_for(remote.profile_read_started.wait(), 1)
+        now[0] += .307
+        cloud.set_stroke(StrokeRange(lower=24, upper=56))
+        meter.update('steady', 37, 'countdown', now[0], ramp=TempoRamp(now[0], 3., 37, 150))
+        frame = meter.motion_frame(now[0], lookahead=HORIZON)
+        cloud.heartbeat()
+        cloud.sync(frame)
+        remote.release_profile_read.set()
+        await task
+        assert cloud.stream is original and original.epoch == epoch
+        assert original.frame == frame and original.stroke == StrokeRange(lower=24, upper=56)
+        assert remote.calls[-1][1] == '/hsp/play' and remote.calls[-1][2]['add']['flush']
+        assert not any(path == '/hsp/add' for _, path, _ in remote.calls)
 
     asyncio.run(run())
 

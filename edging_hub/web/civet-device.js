@@ -113,15 +113,16 @@ function connection(device,onLoss) {
         if (listener) notifications.removeEventListener('characteristicvaluechanged',listener);
         if (!onLoss) close();
         else if (listener && !closed) {
-          enqueue(async()=>{
-            if (closed) return;
+          return enqueue(async()=>{
+            if (closed) return false;
             if (reporting) {
               const stop=new Uint8Array(17);
               stop.set([0x50,1,0]);
               await write(stop);
             }
             await notifications.stopNotifications?.();
-          }).catch(dropped);
+            return !closed;
+          }).catch(()=>{dropped();return false;});
         }
         if (closed) onDrop();
       },

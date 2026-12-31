@@ -14,7 +14,8 @@ const scenarios={
 const labels={
   player:['next replay ready frame wait','start ok error rate_limited cancelled'],
   handy:['connected info mode hamp_state slider_state slider_stroke settings_slider servertime hstp_clocksync '+
-    'hsp_state hsp_setup hsp_play hsp_add hsp_stop hsp_flush buffer recovery_reason recovery profile_retry',
+    'hsp_state hsp_setup hsp_play hsp_add hsp_stop hsp_flush buffer recovery_reason recovery profile_retry '+
+    'profile_watch profile_write profile_setup',
     'ok network timeout transport expired size json invalid http_401 http_403 http_429 http_502 http_503 http_504 '+
     'http_other rejected device_timeout device_offline cancelled clock_gap buffer_empty started attempt stopped '+
     'waiting retry ready restored failed before_write unconfirmed late_ack confirmed']
@@ -81,11 +82,27 @@ function downloadButton(report,name,label='Скачать JSON'){
   return download;
 }
 
+// Only these fixed labels may leave the tab. Never copy exception messages or IDs.
+const stages={
+  live_socket:'Соединение с игровым сервером', engine_boot:'Загрузка движка',
+  civet_link:'Подключение Civet', civet_socket:'Соединение с сервером Civet',
+  civet_server:'Подтверждение сервера Civet', civet_notify:'Подписка Bluetooth',
+  civet_write:'Команда Bluetooth', civet_samples:'Свежие отсчёты Civet',
+  civet_uplink:'Подтверждение потока на сервере', civet_handoff:'Передача потока движку',
+  handy_status:'Проверка Handy', audio:'Запуск аудио', ready:'Проверка условий запуска',
+  grant:'Разрешение на тест', reservation:'Резервирование стенда',
+  worker_start:'Инициализация движка', prepare:'Подготовка оборудования',
+  running:'Выполнение сценария', closure:'Закрытие подключений', availability:'Готовность следующего шага',
+  gone:'Подключение Civet потеряно', sync:'Подтверждение сервера', cloud:'Связь с Handy Cloud'
+};
+
 function reportDetails(report,index,series){
   const box=el(series?'details':'section',undefined,series?'section':'card diagnostic-report');
   const title=scenarios[report.scenario].name+' · '+report.duration_ms+' мс';
   if(series)box.append(el('summary',(index+1)+'. '+title+' · '+outcomes[report.outcome]));
   else box.append(el('h1',outcomes[report.outcome]),el('p',title));
+  if(report.failure_stage)box.append(el('p','Сбой на этапе «'+stages[report.failure_stage]+'»'));
+  if(report.transition)box.append(el('p','Серия остановлена · '+stages[report.transition]));
   const raw=JSON.stringify(report,null,2);
   const data=el('pre',raw);
   data.dataset.diagnosticReport='';
@@ -247,7 +264,7 @@ export function openLab(main,status,api,account,back,retry){
     }),async (scenario,signal)=>{
       const current=await api('diagnostic','GET',undefined,undefined,AbortSignal.any([signal,AbortSignal.timeout(5000)]));
       return current.available && current.scenarios.includes(scenario) && (!scenarios[scenario].media || current.media);
-    },signal);
+    },signal,(report,reason)=>{report.transition=reason;});
     controller.abort();
     active=null;
     if(disposed)return;
@@ -283,7 +300,18 @@ export function openLab(main,status,api,account,back,retry){
     let issued=0,permit,loss,server={},lastFrame,lastSample,started,finished=false,booting=false;
     let timer,expiry,countdown,paused=false,scheduled=false,quiet=false,tempo,pattern;
     let pauseSent=false,unexpectedPause=false,movingSince,autoPause=false,autoStop=false,stopping=false;
-    let startAt=performance.now();
+    const entered=performance.now();
+    let startAt=entered,phase='live_socket',phaseAt=entered,failure;
+    function setStage(name){
+      if(finished || failure || !Object.hasOwn(stages,name))return;
+      phase=name;
+      phaseAt=performance.now();
+    }
+    function captureFailure(name){
+      if(finished || failure)return;
+      failure=Object.hasOwn(stages,name)?name:phase;
+      stats.record('browser.'+failure+'.failed',performance.now()-phaseAt);
+    }
     const cancel=()=>{
       clearInterval(timer);
       clearTimeout(expiry);
@@ -313,10 +341,12 @@ export function openLab(main,status,api,account,back,retry){
           || !confirmed || (handy && !(browser['browser.handy_motion.ok'] || browser['handy.hsp_play.ok']))))
         outcome='incomplete';
       const report={scenario,handy,civet,outcome,duration_ms:Math.round(performance.now()-(started??startAt)),
+        total_ms:Math.round(performance.now()-entered),...(failure?{failure_stage:failure}:{}),
         stop_confirmed:confirmed,browser,server,beats_ms};
       resolve({report,closed});
     }
     function interrupt(){
+      if(civet && civetDevice.state!=='connected')captureFailure('gone');
       if(booting && !disposed)loss();
       else end('interrupted',true);
     }
@@ -341,21 +371,24 @@ export function openLab(main,status,api,account,back,retry){
     }
     const diagnostic={
       selection:Object.freeze({handy,civet,series,automatic}),
-      current,cancel,end,
+      current,cancel,end,stage:setStage,captureFailure,
       metric(event){
         stats.metric(event);
         if(!series || !booting || finished)return;
         if((event.component==='player' && ['error','rate_limited'].includes(event.outcome)) ||
-            (event.component==='handy' && (event.operation==='recovery_reason' || event.outcome==='failed')))
+            (event.component==='handy' && (event.operation==='recovery_reason' || event.outcome==='failed'))){
+          captureFailure(event.component==='handy'?'cloud':'running');
           loss();
+        }
       },
       ready(){
         if(!automatic || !current() || issued || booting)return;
         issued=performance.now();
         q('[data-primary]').click();
       },
-      fail(){
+      fail(reason){
         if(!current())return;
+        captureFailure(reason);
         if(booting)loss();
         else end('rejected',true);
       },
@@ -375,20 +408,22 @@ export function openLab(main,status,api,account,back,retry){
         startAt=performance.now();
         line.hidden=true;
         clearTimeout(expiry);
-        expiry=setTimeout(()=>loss(),20000);
+        expiry=setTimeout(()=>{captureFailure();loss();},20000);
       },
       async permit(body){
         if(!current())throw Error('Запуск отменён');
         if(civet){
+          setStage('civet_uplink');
           // The local BLE indicator can lead the server by several sample intervals.
-          const deadline=performance.now()+3000;
-          const check=AbortSignal.any([signal,AbortSignal.timeout(3000)]);
+          const deadline=performance.now()+5000;
+          const check=AbortSignal.any([signal,AbortSignal.timeout(5000)]);
           while((await api('civet?summary=true','GET',undefined,undefined,check)).state!=='streaming'){
             if(!current() || performance.now()>=deadline)throw Error('Нет свежего потока Civet');
-            await new Promise(resolve=>setTimeout(resolve,100));
+            await new Promise(resolve=>setTimeout(resolve,250));
           }
           if(!current())throw Error('Запуск отменён');
         }
+        setStage('grant');
         const token=await api('diagnostic/permit','POST',{...options,ticket:body.ticket},undefined,
           AbortSignal.any([signal,AbortSignal.timeout(5000)]));
         if(!current())throw Error('Запуск отменён');
@@ -437,12 +472,15 @@ export function openLab(main,status,api,account,back,retry){
         }
       },
       started(narrowStroke){
+        setStage('running');
         started=performance.now();
         stats.record('browser.start.ok',started-startAt);
         let backAt=0,forward=false,narrowed=false;
         timer=setInterval(()=>{
           const now=performance.now(),elapsed=(now-started)/1000;
-          if(!current() || (civet && now-(lastSample??started)>1500) || now-(lastFrame??started)>2000){
+          const staleCivet=civet && now-(lastSample??started)>1500;
+          if(!current() || staleCivet || now-(lastFrame??started)>2000){
+            captureFailure(staleCivet?'civet_samples':'running');
             loss();
             return;
           }

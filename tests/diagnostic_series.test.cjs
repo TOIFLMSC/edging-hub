@@ -50,6 +50,16 @@ test('a busy or unavailable stand stops the series before the next grant',async(
   }
 });
 
+test('a failed transition reports its own stage, without advancing',async()=>{
+  for(const closed of [true,false]){
+    const failures=[];
+    const reports=await runSeries(plan,()=>({report:complete,closed}),()=>false,
+      new AbortController().signal,(report,reason)=>failures.push([report,reason]));
+    assert.deepEqual(reports,[complete]);
+    assert.deepEqual(failures,[[complete,closed?'availability':'closure']]);
+  }
+});
+
 test('the same deadline covers both the previous closure and the next check',async t=>{
   t.mock.timers.enable({apis:['setTimeout']});
   const wait=new Promise(()=>{});

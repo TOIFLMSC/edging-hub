@@ -39,6 +39,21 @@ test('a finished snapshot delivers the last frame before an immediate close ackn
   assert.equal(messages[3].value.state.phase,'finished');
 });
 
+test('a failed early warmup completes a pending series without needing a click',async t=>{
+  const {browserSession}=await import('../edging_hub/web/browser-session.js');
+  const calls=[];
+  globalThis.Worker=class {
+    postMessage({id}){queueMicrotask(()=>this.onmessage({data:{id,error:'sensitive text'}}));}
+    terminate(){}
+  };
+  t.after(()=>{delete globalThis.Worker;});
+  const diagnostic={onLoss(){},cancel(){calls.push('cancel');},fail(code){calls.push(code);}};
+  const local=browserSession(null,{diagnostic});
+  await assert.rejects(local.warm());
+  assert.equal(calls[0],'engine_boot');
+  assert.equal(calls.filter(c=>c==='engine_boot').length,1);
+});
+
 async function fixture(t,status,options={}) {
   const {browserSession}=await import('../edging_hub/web/browser-session.js');
   const sent=[],notices=[];

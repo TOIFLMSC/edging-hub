@@ -36,8 +36,8 @@ export function civetBluetooth(account,getTicket,changed) {
     changed();
     clearTimeout(current.timeout);
     clearInterval(current.heartbeat);
-    current.lease.release();
-    closing=closeSocket(current);
+    const released=current.lease.release();
+    closing=Promise.all([closeSocket(current),released]).then(results=>results.every(ok=>ok!==false));
     current.reject(Error(message ?? 'Связь с Civet прервана'));
   }
 
@@ -90,7 +90,9 @@ export function civetBluetooth(account,getTicket,changed) {
           return;
         }
         link=current;
-        current.timeout=setTimeout(()=>disconnect(current,'Civet не подтвердил подключение'),18000);
+        const stage=name=>{if(link===current)account?.diagnostic?.stage(name);};
+        stage('civet_socket');
+        current.timeout=setTimeout(()=>disconnect(current,'Не удалось подтвердить запуск потока Civet'),18000);
         const live=()=>link===current && (current.lost || ws.readyState===WebSocket.OPEN);
         ws.onclose=event=>{
           current.closing=Promise.resolve(event?.wasClean!==false);
@@ -102,7 +104,10 @@ export function civetBluetooth(account,getTicket,changed) {
           ws.close();
           dropped();
         };
-        ws.onopen=()=>ws.send(JSON.stringify({ticket,device:device.id,timing:true,local:true}));
+        ws.onopen=()=>{
+          stage('civet_server');
+          ws.send(JSON.stringify({ticket,device:device.id,timing:true,local:true}));
+        };
 
         function openGatt() {
           // During a local game notifications go straight to the worker.
@@ -152,13 +157,18 @@ export function civetBluetooth(account,getTicket,changed) {
             try {
               const reply={id:frame.id,ok:true};
               if (frame.type==='open') {
+                stage('civet_notify');
                 reply.battery=await openGatt();
               } else {
+                stage('civet_write');
                 const value=Uint8Array.from(frame.data);
                 if (value[0]===0x66) current.local.clear();
                 await current.lease.write(value);
               }
-              if (live()) ws.send(JSON.stringify(reply));
+              if (live()) {
+                stage('civet_server');
+                ws.send(JSON.stringify(reply));
+              }
             } catch (error) {
               disconnect(current,error.message);
             }

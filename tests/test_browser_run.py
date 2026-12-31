@@ -231,6 +231,38 @@ def test_browser_retries_only_transient_profile_reads(monkeypatch, failure, retr
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('remaining', [.722, .847])
+def test_independent_pro_watch_has_no_following_write_but_keeps_the_original_cutoff(monkeypatch, remaining):
+    from test_handy_cloud import ProMockCloud, prepare, sample
+
+    async def run():
+        now, remote, cloud = await prepare(ProMockCloud())
+        await cloud.step()
+        cloud.stream.rtt = .4
+        now[0] = cloud.stream.points[-1][0] - remaining
+        cloud.heartbeat()
+        cloud.sync(sample(now[0]))
+        cloud.client = FetchCloud(CloudCredentials(connection_key='device', api_key='token'), cloud)
+        events = []
+        cloud.diagnostic = lambda *event: events.append(event)
+
+        async def request(method, path, headers, body, timeout):
+            result = await remote.request(method, path)
+            if path == '/settings/slider':
+                assert remaining * 1000 - 41 <= timeout <= remaining * 1000 - 39
+                return SimpleNamespace(payload=json.dumps({'result':result}), budget=timeout-10)
+            return SimpleNamespace(payload=json.dumps({'result':result}))
+
+        monkeypatch.setitem(sys.modules, 'js', SimpleNamespace(cloudRequest=request))
+        await cloud.check_active_stroke(periodic=True)
+        watch, = [e for e in events if e[0] == 'profile_watch']
+        assert watch[1] == 'ok' and watch[3] == pytest.approx(remaining * 1000 - 50, abs=1)
+        assert cloud.client.timeout_ms('/settings/slider') == pytest.approx(remaining * 1000 - 540, abs=1)
+        assert cloud.playing
+
+    asyncio.run(run())
+
+
 def test_browser_deadlines_follow_rtt_buffer_and_ownership():
     from test_handy_cloud import ProMockCloud, prepare
 

@@ -28,9 +28,9 @@ self.cloudRequest=async(method,path,headers,body,timeout)=>{
       return {failure:'http_'+status};
     }
     const payload=await response.text();
-    return payload.length>=65536?{failure:'size'}:{payload};
+    return payload.length>=65536?{failure:'size'}:{payload,budget:timeout};
   }catch(error){
-    if(signal.aborted) return {failure:'timeout'};
+    if(signal.aborted) return {failure:'timeout',budget:timeout};
     return {failure:error instanceof TypeError?'network':'transport'};
   }
 };

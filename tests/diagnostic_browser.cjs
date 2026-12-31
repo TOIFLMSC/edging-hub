@@ -64,9 +64,7 @@ async function testConnectedLab(page,dir,libraryRequests) {
   await button('Диагностика Stage').click();
   await page.locator('[name=handy]').check();
   assert.equal(await page.locator('[name=civet]').isChecked(),true);
-  await page.locator('[data-lab-add]').click();
-  await page.locator('[name=scenario]').selectOption('pause');
-  await page.locator('[data-lab-add]').click();
+  await page.locator('[data-lab-all]').click();
   await page.screenshot({path:join(dir,'suite.png')});
   const arm=async()=>{
     await page.locator('[data-lab-consent]').check();
@@ -75,18 +73,23 @@ async function testConnectedLab(page,dir,libraryRequests) {
   await page.locator('[data-lab-prepare]').click();
   await arm();
   const summary=page.locator('[data-lab-summary]');
-  await summary.waitFor({timeout:55000});
+  await summary.waitFor({timeout:165000});
   const reports=await summary.locator('[data-diagnostic-report]').evaluateAll(nodes=>nodes.map(n=>JSON.parse(n.textContent)));
-  assert.equal(reports.length,2,JSON.stringify(reports));
-  assert.deepEqual(reports.map(report=>report.scenario),['smoke','pause']);
+  assert.equal(reports.length,5,JSON.stringify(reports.map(r=>[r.scenario,r.outcome,r.failure_stage,r.transition])));
+  assert.deepEqual(reports.map(report=>report.scenario),['smoke','pause','media','tempo','history']);
+  assert.equal(reports[3].browser['browser.stroke.ok']?.count,1);
+  assert.equal(reports[4].browser['browser.back.ok']?.count,1);
+  assert.equal(reports[4].browser['browser.forward.ok']?.count,1);
   assert.equal(reports[1].browser['browser.pause.ok']?.count,1);
   for (const report of reports) {
     assert.equal(report.outcome,'complete',JSON.stringify(report));
     assert.ok(report.stop_confirmed && report.browser['civet.sample.ok'].count>8);
   }
-  assert.equal(cloud.paths.filter(path=>path==='/hsp/play').length,2);
+  const plays=cloud.paths.filter(path=>path==='/hsp/play').length;
+  assert.ok(plays>=5);
+  for(const report of reports)assert.ok(report.browser['handy.profile_write.ok']?.count>0);
   assert.equal(cloud.playing,false);
-  assert.deepEqual(await state(),{connected:true,choices:1,starts:3});
+  assert.deepEqual(await state(),{connected:true,choices:1,starts:6});
   await page.locator('[data-lab-repeat]').click();
   const playing=page.waitForResponse('**/hsp/play');
   await arm();
@@ -96,7 +99,7 @@ async function testConnectedLab(page,dir,libraryRequests) {
   await button('Стоп Handy').click();
   await summary.waitFor({timeout:25000});
   assert.equal(await summary.locator('[data-diagnostic-report]').count(),1);
-  assert.equal(cloud.paths.filter(path=>path==='/hsp/play').length,3);
+  assert.equal(cloud.paths.filter(path=>path==='/hsp/play').length,plays+1);
   assert.equal(cloud.playing,false);
   await page.locator('[data-lab-repeat]').click();
   let lateAck=false;
@@ -187,7 +190,7 @@ async function testConnectedLab(page,dir,libraryRequests) {
     await new Promise(resolve=>setTimeout(resolve,750));
   }
   await button('Генераторы').click();
-  console.log('Global Civet: one chooser, two runs, interruption, restore, disconnect and removal passed.');
+  console.log('Global Civet: one chooser, five runs, interruption, restore, disconnect and removal passed.');
 }
 
 async function run(){
@@ -236,7 +239,7 @@ async function run(){
     await page.locator('[name=password]').fill('synthetic diagnostic login');
     await page.getByRole('button',{name:'Войти',exact:true}).click();
     await testConnectedLab(page,dir,libraryRequests);
-    assert.equal(grants,6);
+    assert.equal(grants,9);
     grants=0;
     await page.getByText('Диагностика Stage',{exact:true}).click();
     await page.evaluate(async()=>{

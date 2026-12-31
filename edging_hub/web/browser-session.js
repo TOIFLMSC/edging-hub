@@ -57,6 +57,10 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice,lea
   function pulse(){
     post({type:'pulse',visible:!disposed && !document.hidden,at:now(),sound:audio()});
   }
+  function bootFailed(){
+    if(!active && !disposed && !retiring)lab?.fail('engine_boot');
+    terminate();
+  }
   function warm(){
     if (!boot) {
       worker=new Worker('/session-worker.js');
@@ -65,7 +69,7 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice,lea
         failed=true;
         notice(problem);
         if(active)void retire(problem);
-        else terminate();
+        else bootFailed();
       };
       worker.onmessage=({data})=>{
         if(data.diagnostic){
@@ -88,7 +92,7 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice,lea
         }
       };
       boot=request('boot',{username:account?.username});
-      boot.catch(()=>terminate());
+      boot.catch(()=>{if(worker)bootFailed();});
     }
     return boot;
   }
@@ -142,6 +146,7 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice,lea
     }catch(err){
       retryAt=now()+1000;
       if(lab || disposed || [401,403,409,413,422].includes(err.status)){
+        lab?.captureFailure('sync');
         void retire('Сервер отклонил запись. Последние данные могли не сохраниться.');
       }else if(closing) notice('Ждём подтверждение сохранения. Оставьте вкладку открытой.');
     }finally{flushing=false;}
@@ -158,11 +163,13 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice,lea
     finished=new Promise(resolve=>{resolveFinish=resolve;});
     try{
       notice('Подготовка игры в браузере…');
+      lab?.stage('engine_boot');
       await warm();
       if(disposed || retiring) throw Error('Запуск отменён');
       if(lab)await lab.permit(body);
       if(disposed || retiring || (lab && document.hidden))throw Error('Запуск отменён');
       const at=now(),wall=Date.now();
+      lab?.stage('reservation');
       const spec=await remote('browser/start','POST',body);
       if(disposed || retiring)throw Error('Запуск отменён');
       if(lab && !spec.diagnostic)throw Error('Режим недоступен');
@@ -170,6 +177,7 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice,lea
       preparingLab=false;
       sensor=Boolean(spec.sensor);
       lastAck=at;
+      lab?.stage('worker_start');
       await request('reserve',{spec,...deadline(spec.lease,at,wall),tokenEnd:at+spec.token_seconds*1000-30000});
       if(disposed) throw Error('Запуск отменён');
       pulse();
@@ -177,8 +185,13 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice,lea
         pulse();
         if(now()-lastAck>=1000) void flush();
       },100);
+      if(sensor)lab?.stage('civet_handoff');
       if(sensor) civet.handoff(bytes=>{lab?.sample();post({type:'sample',bytes,at:now()});},
-        ()=>lab?void retire('Потеряна связь с Civet'):post({type:'lost'}),()=>post({type:'attach'}));
+        ()=>{
+          if(lab){lab.captureFailure('gone');void retire('Потеряна связь с Civet');}
+          else post({type:'lost'});
+        },()=>post({type:'attach'}));
+      lab?.stage('prepare');
       await request('prepare');
       if(disposed || document.hidden || failed || (lab && !lab.current())) throw Error('Запуск отменён');
       pulse();
@@ -196,6 +209,7 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice,lea
     }catch(err){
       if(retiring)throw err;
       if(lab){
+        lab.captureFailure();
         if(scope)void retire('Запуск диагностики прерван');
         else {
           active=false;

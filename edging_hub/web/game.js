@@ -224,22 +224,25 @@ export function openGame(main, preset, remote, back, showResult, notifyRepost, g
         requireCivet=true;
         civetMode.hidden=false;
         civetMode.textContent='Civet · ждём данные…';
+        lab?.stage('civet_link');
         if (!await civet.attach()) throw Error('Нет свежих данных Civet. Проверьте подключение датчика.');
       }
       if (lab) {
+        lab.stage('handy_status');
         await handy.load();
         if (lab.selection.handy && !handy.usesHandy()) throw Error('Подключите Handy в аккаунте.');
       }
       if (!current()) return;
       preparingDevices=primary.disabled=false;
       if (requireCivet) civetMode.textContent='Civet · поток активен';
+      lab?.stage('ready');
       lab?.ready();
     } catch (err) {
       if (!current()) return;
       preparingDevices=primary.disabled=false;
       if (requireCivet && !civet.streaming) civetMode.textContent='Civet · нет данных';
       error.textContent=err.message;
-      if (lab?.selection.automatic) lab.fail();
+      if (lab?.selection.series) lab.fail();
     }
   }
   const serviceMarks=civetMarkers(api,()=>ticket,()=>gameId,at=>serverClock.inputEstimate(at));
@@ -501,8 +504,13 @@ export function openGame(main, preset, remote, back, showResult, notifyRepost, g
         if (disposed) return false;
       }
       if (action==='play') {
+        lab?.stage('handy_status');
         fields={preset:preset.id,...await handy.startOptions(),...(civetOptions ?? civet.startOptions())};
-        if (fields.handy) await requireHandyAudio(startingAudio);
+        if (fields.handy) {
+          lab?.stage('audio');
+          await requireHandyAudio(startingAudio);
+        }
+        lab?.stage('ready');
       }
       if (resumingHandy) {
         fields=handy.confirmedOptions();
@@ -537,7 +545,7 @@ export function openGame(main, preset, remote, back, showResult, notifyRepost, g
     if (startup || busy || !ticket || state || preparingDevices) return;
     if (requireCivet && !civet.streaming) {
       error.textContent='Нет свежих данных Civet. Переподключите датчик или измените выбор перед запуском.';
-      if (lab?.selection.automatic) lab.fail();
+      if (lab?.selection.series) lab.fail('civet_samples');
       return;
     }
     const startingAudio=sound.arm();
@@ -1106,7 +1114,7 @@ export function openGame(main, preset, remote, back, showResult, notifyRepost, g
     connection.onclose=event=>{
       if (socket!==connection || disposed) return;
       if (lab?.selection.series) {
-        lab.fail();
+        lab.fail('live_socket');
         return;
       }
       if(local.active){

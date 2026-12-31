@@ -5,7 +5,7 @@ import pytest
 
 from edging_hub.diagnostic_metrics import Meter, diagnostic_metric, snapshot
 from tools.lab_media import CLIPS
-from tools.lab_motion import compare, position
+from tools.lab_motion import compare, compare_step, position
 
 
 def test_diagnostic_scope_bounds_samples_without_crossing_tasks():
@@ -51,6 +51,33 @@ def test_optical_offset_uses_one_lower_reversal_per_cycle_and_rejects_bad_tracki
     assert not compare(samples, [t+60000 for t in beats])["usable"]
     assert not compare(samples[::5], beats)["usable"]
     assert compare(samples, [*beats[:5], *beats[6:]])["matched"] == 8
+
+
+def test_optical_series_limits_each_measurement_to_one_stable_segment():
+    beats = list(range(0, 5001, 500))
+    samples = [[t, 50 - 30 * cos(tau * (t-40)/500)] for t in range(-5000, 6001, 20)]
+    entry = dict(scenario='media', beats_ms=beats)
+    report = dict(reports=[dict(scenario='pause', beats_ms=[]),entry])
+    assert not compare_step(samples, report, 1)['usable']
+    result = compare_step(samples, report, 2)
+    assert result['usable'] and result['segments'][0]['median_offset_ms'] == 40
+    assert not compare_step(samples[:300]+samples[315:], report, 2)['usable']
+    entry['beats_ms'] = beats + [5300,5600,5900]
+    assert not compare_step(samples, report, 2)['usable']
+    with pytest.raises(ValueError):
+        compare_step(samples,report,0)
+
+
+def test_track_bright_sleeve_at_different_exposures_and_reject_ambiguous_positions():
+    np = pytest.importorskip('numpy')
+    pytest.importorskip('cv2')
+    axis = (20,60,220,60)
+    image = np.full((120,240,3),30,dtype='uint8')
+    for level in (110,245):
+        image[44:77,66:95] = level
+        assert position(image,axis,28,carriage=True) == pytest.approx(30,abs=.5)
+    image[44:77,146:175] = 220
+    assert position(image,axis,28,carriage=True) is None
 
 
 def test_local_marker_tracking_rejects_ambiguity():

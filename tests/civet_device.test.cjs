@@ -289,6 +289,22 @@ test('an exclusive lock protects the device from competing restore and one-shot 
   assert.equal(await tab.restore(),true);
 });
 
+test('a series waits for the BLE unsubscribe and fails closed on a rejected teardown',async t=>{
+  const {civetDevice,first,game}=await fixture(t);
+  await civetDevice.connect();
+  const play=game();
+  await play.connect();
+  const stop=Promise.withResolvers();
+  first.pressure.stopNotifications=()=>stop.promise;
+  let done=false;
+  const closed=play.close().then(value=>{done=true;return value;});
+  await tick();
+  assert.equal(done,false);
+  stop.reject(Error('failure'));
+  assert.equal(await closed,false);
+  assert.equal(civetDevice.state,'lost');
+});
+
 test('the close result waits for the socket and reports a failed close after handoff',async t=>{
   const {civetDevice,first,game,sockets}=await fixture(t);
   await civetDevice.connect();
