@@ -1,9 +1,19 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
-const {runSeries}=require('../edging_hub/web/lab-series.js');
+const {lostSeriesControl,runSeries}=require('../edging_hub/web/lab-series.js');
 
 const plan={items:['smoke','pause','smoke']};
 const complete={outcome:'complete',stop_confirmed:true};
+
+test('a paused scenario must retain drive control until a confirmed finish',()=>{
+  const frame={state:{phase:'paused'},control:true,handy_armed:true};
+  assert.equal(lostSeriesControl(frame,true),false);
+  frame.handy_armed=false;
+  assert.equal(lostSeriesControl(frame,true),true);
+  assert.equal(lostSeriesControl(frame,false),false);
+  frame.state.phase='finished';
+  assert.equal(lostSeriesControl(frame,true),false);
+});
 
 test('a repeated scenario follows the previous closure and fresh stand check',async()=>{
   const events=[];

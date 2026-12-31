@@ -1,3 +1,11 @@
+// A planned pause retains control of Handy. A disarmed drive, even while
+// paused, must never be armed again by advancing the queue.
+export function lostSeriesControl(frame,handy){
+  return frame.state?.phase!=='finished' &&
+    (frame.control===false || (handy && frame.handy_armed===false) ||
+      Boolean(frame.civet_handy_lost || frame.state?.civet_fallback));
+}
+
 async function readyForNext(closed,next,check,signal,timeout){
   const watchdog=new AbortController();
   const timer=setTimeout(()=>watchdog.abort(),timeout);

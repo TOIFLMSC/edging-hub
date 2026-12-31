@@ -65,6 +65,7 @@ async function testConnectedLab(page,dir,libraryRequests) {
   await page.locator('[name=handy]').check();
   assert.equal(await page.locator('[name=civet]').isChecked(),true);
   await page.locator('[data-lab-add]').click();
+  await page.locator('[name=scenario]').selectOption('pause');
   await page.locator('[data-lab-add]').click();
   await page.screenshot({path:join(dir,'suite.png')});
   const arm=async()=>{
@@ -77,6 +78,8 @@ async function testConnectedLab(page,dir,libraryRequests) {
   await summary.waitFor({timeout:55000});
   const reports=await summary.locator('[data-diagnostic-report]').evaluateAll(nodes=>nodes.map(n=>JSON.parse(n.textContent)));
   assert.equal(reports.length,2,JSON.stringify(reports));
+  assert.deepEqual(reports.map(report=>report.scenario),['smoke','pause']);
+  assert.equal(reports[1].browser['browser.pause.ok']?.count,1);
   for (const report of reports) {
     assert.equal(report.outcome,'complete',JSON.stringify(report));
     assert.ok(report.stop_confirmed && report.browser['civet.sample.ok'].count>8);

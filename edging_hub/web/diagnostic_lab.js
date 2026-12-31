@@ -1,7 +1,7 @@
 import {openGame} from './game.js';
 import {el} from './editor.js';
 import {civetDevice} from './civet-device.js';
-import {runSeries} from './lab-series.js';
+import {lostSeriesControl,runSeries} from './lab-series.js';
 
 const scenarios={
   smoke:{name:'Запуск и остановка',seconds:5},
@@ -412,8 +412,7 @@ export function openLab(main,status,api,account,back,retry){
       frame(frame){
         const now=performance.now();
         stats.motion(frame);
-        if(series && started && frame.state?.phase!=='finished' &&
-            (frame.control===false || frame.civet_handy_lost || frame.state?.civet_fallback)){
+        if(series && started && lostSeriesControl(frame,handy)){
           loss();
           return;
         }
