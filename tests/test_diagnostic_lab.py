@@ -170,6 +170,31 @@ def test_lease_and_ttl_do_not_allow_reclaim(stand, monkeypatch):
     assert not stand.live.active()
 
 
+def test_permit_cannot_follow_a_reconnected_handy(stand):
+    cloud = stand.live.handy_cloud
+    headers = grant(stand, handy=True)
+    cloud.connection_id = "different-connection"
+    command = stand.command | dict(handy=True, handy_connection=cloud.connection_id,
+                                   handy_stroke=cloud.stroke.model_dump())
+    assert stand.client.post(START, headers=headers, json=command).status_code == 409
+    assert not stand.live.active()
+    assert not stand.accounts.devices(stand.admin.id)[0].stop_pending
+
+
+def test_permit_cannot_follow_a_replaced_sensor(stand, monkeypatch):
+    live = stand.live
+    def connect():
+        peer = BrowserConnection(None, BrowserHello(ticket=stand.body["ticket"], device="fixture"))
+        live.civet.stream.transport.peer = peer
+        monkeypatch.setattr(live, "browser_civet_link", lambda ticket: (peer, 0))
+        return peer
+    connect()
+    headers = grant(stand, civet=True)
+    command = stand.command | dict(civet_browser_link=connect().binding(0))
+    assert stand.client.post(START, headers=headers, json=command).status_code == 409
+    assert not live.active()
+
+
 def test_handy_stop_guard_and_stroke(stand):
     client, live = stand.client, stand.live
     device = stand.accounts.devices(stand.admin.id)[0]
@@ -240,8 +265,10 @@ def test_lost_handy_owner_keeps_pending_stop(stand, monkeypatch):
     assert not live.active()
     assert stand.accounts.device(stand.admin.id, device.id).stop_pending
     ticket = live.connect(lambda: True)
-    headers = grant(stand, ticket=ticket, handy=True)
-    assert stand.client.post(START, headers=headers, json=stand.command | command | {"ticket": ticket}).status_code == 409
+    # Disconnected devices now fail before issuance, not just at launch.
+    assert stand.client.post(PERMIT, json=stand.body | {"ticket": ticket, "handy": True}).status_code == 409
+    assert stand.client.post(START, headers=headers, json=stand.command | command | {"ticket": ticket}).status_code == 403
+    assert stand.accounts.device(stand.admin.id, device.id).stop_pending
 
 
 def test_shared_stand_and_revoked_web_session(tmp_path, monkeypatch):

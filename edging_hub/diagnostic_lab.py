@@ -97,6 +97,21 @@ class PermitInput(Model):
     ttl: int = Field(strict=True, ge=5, le=MAX_TTL)
 
 
+def _bindings(live, body):
+    motor = sensor = None
+    if body.handy:
+        cloud = live.handy_cloud
+        if not cloud or not cloud.device_id or not cloud.connection_id:
+            raise HTTPException(409, "Подключите Handy перед диагностикой")
+        motor = (cloud.device_id, cloud.connection_id, cloud.stroke.lower, cloud.stroke.upper)
+    if body.civet:
+        link = live.browser_civet_link(body.ticket)
+        if not link:
+            raise HTTPException(409, "Нет свежего потока Civet")
+        sensor = link[0].binding(link[1])
+    return motor, sensor
+
+
 @dataclass(frozen=True)
 class Permit:
     value: str
@@ -104,6 +119,7 @@ class Permit:
     expires: float
     peer: str | None
     account: str | None
+    bindings: tuple
 
     def matches(self, value):
         return value.isascii() and secrets.compare_digest(self.value, value)
@@ -115,6 +131,8 @@ class Permit:
                 or bool(cmd.civet_browser_link) != self.body.civet or cmd.civet_mode != "battle"
                 or cmd.preset != "diagnostic"):
             raise HTTPException(403, "Запуск не соответствует разрешению")
+        if self.bindings != _bindings(live, self.body):
+            raise HTTPException(409, "Подключение или диапазон изменились. Подготовьте запуск заново")
         if self.peer and (_peer(live, public_origin, root) != self.peer
                           or live.diagnostic_account() != self.account):
             raise HTTPException(409, "Тестовый канал недоступен")
@@ -156,7 +174,8 @@ def diagnostic_router(live, keys, connecting, public_origin, root):
         account = live.diagnostic_account() if peer else None
         if body.scenario in MEDIA_SCENARIOS and not account:
             raise HTTPException(409, "Тестовый канал недоступен")
-        permit = Permit(secrets.token_urlsafe(32), body, time.monotonic() + PERMIT_SECONDS, peer, account)
+        permit = Permit(secrets.token_urlsafe(32), body, time.monotonic() + PERMIT_SECONDS,
+                        peer, account, _bindings(live, body))
         live.diagnostic_permit = permit
         return dict(permit=permit.value, ttl=body.ttl, expires_in=PERMIT_SECONDS)
 

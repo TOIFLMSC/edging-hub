@@ -80,9 +80,9 @@ async function run(){
     for(const device of ['handy','civet']){
       await assert.rejects(runDiagnostic(page,{unattended:true,[device]:true}),/operator must confirm/);
     }
-    for(const scenario of ['history','pause','tempo','smoke','smoke']){
+    for(const scenario of ['history','pause','tempo','smoke','smoke','smoke']){
       const count=grants;
-      const manualStop=scenario==='smoke' && !failSync;
+      const unexpectedPause=count===3,manualStop=count===4;
       const result=runDiagnostic(page,{scenario,civet:manualStop,timeout:50000,unattended:scenario==='history'});
       if(scenario!=='history'){
         await consent.waitFor();
@@ -99,6 +99,10 @@ async function run(){
         assert.equal(await consent.isChecked(),false);
         await consent.check();
         await start.click();
+        if(unexpectedPause){
+          await page.locator('[data-pause]:enabled').waitFor();
+          await page.keyboard.press('KeyP');
+        }
         if(manualStop){
           await Promise.race([page.locator('[data-stop-session]').waitFor(),result.then(r=>{
             throw Error('Civet did not start: '+r.outcome);
@@ -110,7 +114,9 @@ async function run(){
       const report=await result;
       assert.equal(grants,count+1);
       assert.equal(report.scenario,scenario);
-      assert.equal(report.outcome,failSync?'interrupted':manualStop?'stopped':'complete',JSON.stringify(report));
+      const expected=failSync?'interrupted':manualStop?'stopped':unexpectedPause?'incomplete':'complete';
+      assert.equal(report.outcome,expected,JSON.stringify(report));
+      if(unexpectedPause)assert.equal(report.browser['browser.pause.unexpected'].count,1);
       if(manualStop){
         assert.ok(report.browser['civet.sample.ok'].count>0);
         assert.ok(report.stop_confirmed);
@@ -135,7 +141,7 @@ async function run(){
       }
     }
     assert.ok(batches.every(b=>b.rows.length===0 && b.events.length===0));
-    assert.equal(grants,5);
+    assert.equal(grants,6);
     assert.deepEqual(errors,[]);
     assert.deepEqual(libraryRequests,[]);
   }finally{

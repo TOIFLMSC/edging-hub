@@ -141,6 +141,7 @@ export function openLab(main,status,api,account,back,retry){
     const q=selector=>main.querySelector(selector);
     let issued=0,permit,loss,server={},lastFrame,lastSample,started,finished=false,booting=false;
     let timer,expiry,countdown,paused=false,scheduled=false,quiet=false,tempo,pattern;
+    let pauseSent=false,unexpectedPause=false;
     let startAt=performance.now();
     const cancel=()=>{
       clearInterval(timer);
@@ -157,7 +158,7 @@ export function openLab(main,status,api,account,back,retry){
       closeGame=null;
       document.body.classList.remove('on-stage');
       const browser=stats.snapshot();
-      if(outcome==='complete' && (!browser['browser.frame.ok'] || (scenario==='pause' && !paused)
+      if(outcome==='complete' && (unexpectedPause || !browser['browser.frame.ok'] || (scenario==='pause' && !paused)
           || (scenarios[scenario].media && !browser['player.frame.ok']) || (civet && !lastSample)
           || (scenario==='history' && (!browser['browser.back.ok'] || !browser['browser.forward.ok']))
           || (scenario==='tempo' && !browser['browser.tempo.ok'] && !browser['browser.pattern.ok'])
@@ -237,19 +238,23 @@ export function openLab(main,status,api,account,back,retry){
           tempo=bpm;
           pattern=next;
         }
-        if(frame.state?.phase==='paused')paused=true;
+        if(frame.state?.phase==='paused' && !paused){
+          paused=true;
+          unexpectedPause=!pauseSent;
+          stats.record(unexpectedPause?'browser.pause.unexpected':'browser.pause.ok',0);
+        }
       },
       started(narrowStroke){
         started=performance.now();
         stats.record('browser.start.ok',started-startAt);
-        let pauseSent=false,backAt=0,forward=false,narrowed=false;
+        let backAt=0,forward=false,narrowed=false;
         timer=setInterval(()=>{
           const now=performance.now(),elapsed=(now-started)/1000;
           if(!current() || (civet && now-(lastSample??started)>1500) || now-(lastFrame??started)>2000){
             loss();
             return;
           }
-          if(scenario==='pause' && elapsed>=2 && !pauseSent){
+          if(scenario==='pause' && elapsed>=2 && !pauseSent && !paused && !q('[data-pause]').disabled){
             pauseSent=true;
             q('[data-pause]').click();
           }
