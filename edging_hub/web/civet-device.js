@@ -136,6 +136,13 @@ let username=null, remembered=null, active=null, pending=null;
 let state='disconnected', message='';
 const subscribers=new Set();
 const storageKey=()=> 'edging-hub.civet.'+username;
+if (typeof window!=='undefined') window.addEventListener('storage',event=>{
+  if (!username || (event.key!==null && event.key!==storageKey())) return;
+  if (event.newValue!==remembered) {
+    remembered=event.newValue;
+    disconnect();
+  }
+});
 function notify(next,detail='') {
   state=next;
   message=detail;

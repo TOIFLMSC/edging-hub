@@ -112,6 +112,8 @@ function showReports(main,plan,reports,back,retry,next,repeat){
     const count=reports.filter(report=>report.outcome==='complete' && report.stop_confirmed).length;
     box.append(el('h1',count===plan.items.length?'Серия завершена':'Серия прервана'),
       el('p',deviceLabel(plan)+' · Завершено '+count+' из '+plan.items.length));
+    if(reports.some(report=>report.handy && !report.stop_confirmed))
+      box.append(el('strong','Остановка Handy не подтверждена. Проверьте устройство.'));
     reports.forEach((report,index)=>box.append(reportDetails(report,index,true)));
     const remaining=plan.items.slice(reports.length);
     if(remaining.length)box.append(el('p','Не запущены · '+remaining.map(id=>scenarios[id].name).join(', ')));
@@ -280,7 +282,7 @@ export function openLab(main,status,api,account,back,retry){
     const q=selector=>main.querySelector(selector);
     let issued=0,permit,loss,server={},lastFrame,lastSample,started,finished=false,booting=false;
     let timer,expiry,countdown,paused=false,scheduled=false,quiet=false,tempo,pattern;
-    let pauseSent=false,unexpectedPause=false,movingSince,autoPause=false,autoStop=false;
+    let pauseSent=false,unexpectedPause=false,movingSince,autoPause=false,autoStop=false,stopping=false;
     let startAt=performance.now();
     const cancel=()=>{
       clearInterval(timer);
@@ -321,6 +323,9 @@ export function openLab(main,status,api,account,back,retry){
     seriesSignal.addEventListener('abort',interrupt,{once:true});
     function stop(scheduledStop){
       if(finished)return;
+      if(!scheduledStop)scheduled=false;
+      if(stopping)return;
+      stopping=true;
       if(!booting){
         if(!series)return back();
         return end('stopped',true);
@@ -517,7 +522,13 @@ export function openLab(main,status,api,account,back,retry){
       },{capture:true,signal});
     }
     q('[data-stop-session]').addEventListener('click',()=>{
-      if(!autoStop)scheduled=false;
+      if(autoStop)return;
+      // A late server acknowledgement must never turn a manual finish into a scheduled one.
+      stopping=true;
+      scheduled=false;
+      clearInterval(timer);
+      clearTimeout(countdown);
+      countdown=setTimeout(()=>loss(),12000);
     },{capture:true,signal});
     primary.before(line);
     consent.onclick=event=>{

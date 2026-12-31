@@ -7,7 +7,7 @@ const {createServer}=require('node:net');
 const {chromium}=require('playwright');
 const {runDiagnostic}=require('../tools/diagnostic_lab.cjs');
 
-async function testConnectedLab(page,dir) {
+async function testConnectedLab(page,dir,libraryRequests) {
   const button=name=>page.getByRole('button',{name,exact:true});
   const tile=page.locator('[data-device="civet"]');
   const state=()=>page.evaluate(()=>{
@@ -15,7 +15,8 @@ async function testConnectedLab(page,dir) {
     return {connected,choices,starts:writes.filter(row=>row[0]===80 && row[2]===208).length};
   });
   const cloud=await require('./mock_handy_cloud.cjs')(page);
-  await button('Настройки').click();
+  await Promise.all([page.waitForResponse('**/api/telegram/status'),button('Настройки').click()]);
+  assert.deepEqual(libraryRequests.splice(0),['/api/telegram/status']);
   await button('Открыть устройства').click();
   await page.locator('[data-device]').filter({hasText:'Handy 2 Pro'}).click();
   await button('Подключить Handy').click();
@@ -34,9 +35,30 @@ async function testConnectedLab(page,dir) {
   await page.locator('[data-primary]:enabled').waitFor();
   assert.equal((await state()).starts,0);
   await button('К карточке запуска').click();
+  // A server-driven profile may still publish the previous, finished game.
+  await page.evaluate(()=>{
+    const Native=WebSocket;
+    globalThis.previousFrames=0;
+    globalThis.WebSocket=class extends Native {
+      constructor(...args){
+        super(...args);
+        if(!this.url.endsWith('/live/ws'))return;
+        globalThis.WebSocket=Native;
+        this.addEventListener('message',event=>{
+          const frame=JSON.parse(event.data);
+          if(frame.available && !frame.state){
+            globalThis.previousFrames++;
+            frame.state={id:'previous',phase:'finished'};
+            Object.defineProperty(event,'data',{value:JSON.stringify(frame)});
+          }
+        });
+      }
+    };
+  });
   await select.check();
   await button('Перейти в игру').click();
   await page.getByText('Civet · поток активен',{exact:true}).waitFor();
+  assert.ok(await page.evaluate(()=>globalThis.previousFrames>0));
   await button('К карточке запуска').click();
   await button('Генераторы').click();
   await button('Диагностика Stage').click();
@@ -63,6 +85,37 @@ async function testConnectedLab(page,dir) {
   assert.equal(cloud.playing,false);
   assert.deepEqual(await state(),{connected:true,choices:1,starts:3});
   await page.locator('[data-lab-repeat]').click();
+  const playing=page.waitForResponse('**/hsp/play');
+  await arm();
+  await page.locator('[data-stop-session]').waitFor();
+  await playing;
+  await button('Handy').click();
+  await button('Стоп Handy').click();
+  await summary.waitFor({timeout:25000});
+  assert.equal(await summary.locator('[data-diagnostic-report]').count(),1);
+  assert.equal(cloud.paths.filter(path=>path==='/hsp/play').length,3);
+  assert.equal(cloud.playing,false);
+  await page.locator('[data-lab-repeat]').click();
+  let lateAck=false;
+  const delayFinal=async route=>{
+    if(route.request().postDataJSON().state?.phase!=='finished')return route.fallback();
+    lateAck=true;
+    await new Promise(resolve=>setTimeout(resolve,1800));
+    await route.fallback();
+  };
+  await page.route('**/api/browser/sync',delayFinal);
+  await arm();
+  await page.locator('[data-stop-session]').waitFor();
+  await page.waitForTimeout(3700);
+  await page.locator('[data-stop-session]').click();
+  await summary.waitFor({timeout:25000});
+  await page.unroute('**/api/browser/sync',delayFinal);
+  assert.equal(lateAck,true);
+  const stopped=summary.locator('[data-diagnostic-report]');
+  assert.equal(await stopped.count(),1);
+  assert.equal(JSON.parse(await stopped.textContent()).outcome,'stopped');
+  assert.equal(cloud.playing,false);
+  await page.locator('[data-lab-repeat]').click();
   await arm();
   await page.locator('[data-stop-session]').waitFor();
   await page.waitForResponse(r=>r.url().endsWith('/api/browser/sync') && r.ok());
@@ -87,9 +140,46 @@ async function testConnectedLab(page,dir) {
   await tile.getByText('Не подключён').waitFor();
   assert.equal((await state()).connected,false);
   await tile.click();
-  await button('Удалить устройство').click();
-  await button('Удалить').click();
+  await button('Подключить Civet').click();
+  await tile.getByText('Подключён',{exact:true}).waitFor();
+  const other=await page.context().newPage();
+  await other.addInitScript(require('./civet_mock.cjs'));
+  await other.goto(page.url());
+  await other.locator('[data-device="civet"]').click();
+  await other.getByRole('button',{name:'Удалить устройство',exact:true}).click();
+  await other.getByRole('button',{name:'Удалить',exact:true}).click();
+  await other.locator('[data-device="civet"]').waitFor({state:'detached'});
+  await other.close();
+  await page.waitForFunction(()=>!globalThis.civetBluetoothFixture.connected);
+  await page.reload();
+  await page.locator('[data-device="add"]').waitFor();
   await tile.waitFor({state:'detached'});
+  const handyTile=page.locator('[data-device]').filter({hasText:'Handy 2 Pro'});
+  if(await handyTile.getByText('Не подключён',{exact:true}).count()){
+    await handyTile.click();
+    await button('Подключить Handy').click();
+    await handyTile.getByText('Подключён',{exact:true}).waitFor();
+  }
+  // Exit between reservation and the first local frame. A delayed Cloud result
+  // must not start the motor or consume the next permit.
+  const before=cloud.paths.filter(path=>path==='/hsp/play').length;
+  await button('Генераторы').click();
+  await button('Диагностика Stage').click();
+  await page.locator('[name=handy]').check();
+  await page.locator('[data-lab-add]').click();
+  await page.locator('[data-lab-add]').click();
+  await page.locator('[data-lab-prepare]').click();
+  const hold=Promise.withResolvers();
+  await page.route('**/v3/connected',async route=>{await hold.promise;await route.fallback();},{times:1});
+  const configuring=page.waitForRequest('**/v3/connected');
+  await arm();
+  await configuring;
+  try{await page.locator('[data-exit]').click();}finally{hold.resolve();}
+  await summary.waitFor({timeout:22000});
+  assert.equal(await summary.locator('[data-diagnostic-report]').count(),1);
+  assert.equal(cloud.paths.filter(path=>path==='/hsp/play').length,before);
+  await page.waitForFunction(async()=> (await (await fetch('/api/diagnostic')).json()).available,
+    null,{polling:1000,timeout:33000});
   await button('Генераторы').click();
   console.log('Global Civet: one chooser, two runs, interruption, restore, disconnect and removal passed.');
 }
@@ -113,7 +203,8 @@ async function run(){
       await new Promise(resolve=>setTimeout(resolve,100));
     }
     browser=await chromium.launch({channel:'chrome',headless:true});
-    const page=await browser.newPage({viewport:{width:1280,height:800}});
+    const context=await browser.newContext({viewport:{width:1280,height:800}});
+    const page=await context.newPage();
     await page.addInitScript(require('./civet_mock.cjs'));
     const errors=[],batches=[],libraryRequests=[];
     let grants=0,failSync=false;
@@ -138,8 +229,8 @@ async function run(){
     await page.locator('[name=username]').fill('admin');
     await page.locator('[name=password]').fill('synthetic diagnostic login');
     await page.getByRole('button',{name:'Войти',exact:true}).click();
-    await testConnectedLab(page,dir);
-    assert.equal(grants,3);
+    await testConnectedLab(page,dir,libraryRequests);
+    assert.equal(grants,6);
     grants=0;
     await page.getByText('Диагностика Stage',{exact:true}).click();
     await page.evaluate(async()=>{

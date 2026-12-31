@@ -38,6 +38,8 @@ export function deviceCatalog(api, {button, actions, accountDialog, editDialog, 
   const unsubscribe=civetDevice.subscribe(({message})=>{
     detail=message;
     paintSensor();
+    if (state?.civet?.saved && !pending && !civetDevice.remembered && civetDevice.state==='disconnected')
+      void refresh();
   });
   let watching, recheck, updateDialog;
   panel.dispose=()=>{

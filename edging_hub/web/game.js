@@ -195,7 +195,8 @@ export function openGame(main, preset, remote, back, showResult, notifyRepost, g
   const updateMotion=gameMotion(stage,q('.motion-scene'),q('.motion-effects'));
   const updateCivetMotion=civetMotion(q('[data-civet-motion]'));
   const handyButton=q('[data-open-handy]');
-  const handy=handyPanel(api,{session:()=>({ticket,game:gameId}),stop:()=>send('handy_stop'),managed:Boolean(account),
+  const handy=handyPanel(api,{session:()=>({ticket,game:gameId}),
+    stop:()=>lab?.selection.series ? back() : send('handy_stop'),managed:Boolean(account),
     onMode(withHandy,label) {
       if (label) {
         const badge=q('[data-handy-mode]');
@@ -214,7 +215,7 @@ export function openGame(main, preset, remote, back, showResult, notifyRepost, g
   const civetMode=q('[data-civet-mode]');
   let preparingDevices=false, preparedTicket, requireCivet=Boolean(useCivet && !lab);
   async function prepareDevices(data) {
-    if ((!lab && !useCivet) || !ticket || !data.available || data.state || preparedTicket===ticket) return;
+    if ((!lab && !useCivet) || !ticket || !data.available || state || preparedTicket===ticket) return;
     const owner=preparedTicket=ticket;
     const current=()=>!disposed && !sleeping && ticket===owner && !state;
     preparingDevices=primary.disabled=true;
@@ -1002,6 +1003,7 @@ export function openGame(main, preset, remote, back, showResult, notifyRepost, g
     if (!mediaHidden && pendingLocalFrame) requestAnimationFrame(()=>requestAnimationFrame(()=>pendingLocalFrame?.()));
   };
   q('[data-exit]').onclick=()=>{
+    if(lab)return back();
     if(local.active){
       if(state && window.confirm('Завершить локальную сессию и перейти к результатам?')) command('stop_session');
     }else back();
