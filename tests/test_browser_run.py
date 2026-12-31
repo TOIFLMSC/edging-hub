@@ -66,6 +66,8 @@ def test_retries_ordering_exclusive_restart_and_journal(tmp_path):
         assert client.post('/api/live', json={'ticket':ticket,'game':spec['game'],
                            'action':'claim','command_id':'next','ui_protocol':5}).status_code == 409
         engine = Engine(spec)
+        with pytest.raises(ValueError, match="Handy"):
+            asyncio.run(engine.message({"type":"stroke","stroke":{"lower":10,"upper":35}}))
         state = engine.command(dict(action='play', command_id='one', preset=live.preset, ui_protocol=5))
         assert live.state == state
         data = dict(access=spec['access'],game=spec['game'],seq=1,**engine.drain())
@@ -118,8 +120,10 @@ def test_restored_session_closes_prior_sensor_batch(tmp_path):
         update.seq, update.rows = 2, []
         update.state = dict(restarted.state, phase="finished", reason="finished")
         assert synchronize(restarted, None, update)['closed']
+        assert spec['game'] in restarted.civet.calibration.pending
         with closing(live.civet.log._connect()) as db:
             assert db.execute("SELECT status FROM recording WHERE game_id=?", (spec['game'],)).fetchone()[0] == "complete"
+            assert live.civet.log._metadata(db, spec['game'])["clock"] == "browser_monotonic_ns"
 
 
 def test_expired_reservation_cannot_be_reclaimed_by_old_tab(tmp_path, monkeypatch):

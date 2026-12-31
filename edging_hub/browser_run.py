@@ -232,8 +232,12 @@ def write_sensor(db, run, update, closing_game):
         stamp = update.rows[0]['received_ns']
         db.execute("INSERT INTO sensor.recording VALUES(?,?,?,?,?,NULL,'open',NULL)",
                    (key, str(uuid4()), run.mode, 'web-bluetooth', stamp))
+    # The transport alone does not identify which clock stamped a Web Bluetooth sample.
+    rows = update.rows
+    if rows and not existing:
+        rows = [dict(rows[0], clock="browser_monotonic_ns"), *rows[1:]]
     db.executemany("INSERT INTO sensor.event(game_id,data) VALUES(?,?)",
-                   ((key,json.dumps(r,allow_nan=False)) for r in update.rows))
+                   ((key,json.dumps(r,allow_nan=False)) for r in rows))
     if closing_game:
         last = db.execute("SELECT data FROM sensor.event WHERE game_id=? ORDER BY id DESC LIMIT 1",(key,)).fetchone()
         if last:
@@ -299,7 +303,7 @@ def synchronize(live, keys, update):
     run.sensor_started = sensor or run.sensor_started
     run.until, run.locked = now+RESERVE_SECONDS, update.locked
     if done:
-        if live.civet and run.mode == 'service':
+        if live.civet and run.sensor_started:
             live.civet.calibration.pending.add(key)
         if run.device and update.quiet:
             keys.mark_motion(run.device,False)

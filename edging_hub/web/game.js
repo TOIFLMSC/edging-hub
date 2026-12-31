@@ -715,9 +715,10 @@ export function openGame(main, preset, remote, back, showResult, notifyRepost, g
     beat=state?data.beat:null; received=performance.now();
     dots.hidden=!beat?.mask.length;
     const phase=state?.phase;
-    handyButton.hidden=!ticket || !(data.control || (!state && data.available));
+    const canConfigure=ticket && (data.control || (!state && data.available));
+    handyButton.hidden=!canConfigure || (data.browser_local && !data.browser_handy);
     if (handyButton.hidden && !handy.form.hidden) showHandy(false);
-    civet.update(Boolean(data.civet_available && !handyButton.hidden && !data.civet_blind),Boolean(state),
+    civet.update(Boolean(data.civet_available && canConfigure && !data.civet_blind),Boolean(state),
       data.civet_browser,data.civet_browser_link,data);
     serviceMarks.hidden=!data.civet_markers;
     const civetSample=data.civet_motion?.sample;
@@ -759,7 +760,8 @@ export function openGame(main, preset, remote, back, showResult, notifyRepost, g
     q('[data-handy-mode]').hidden=Boolean(state || !account || !q('[data-handy-mode]').textContent);
     if (!duration.hidden && !forecastRequest) refreshForecast();
     q('.bottom-left').hidden=q('.bottom-right').hidden=!state;
-    const refill=data.control && phase==='paused' ? data.civet_refill : null;
+    const blindLost=data.browser_local && data.civet_blind && !data.civet_browser_link && !data.civet_refill;
+    const refill=data.control && phase==='paused' ? (blindLost?'lost':data.civet_refill) : null;
     pause.disabled=Boolean(refill) || !data.control || !state?.actions.includes(phase==='paused'?'resume':'pause') ||
       Boolean(data.handy_reconnect_pending) || handy.reconnectPending();
     pause.textContent=phase==='paused'?'P · Продолжить':'P · Пауза';
@@ -804,7 +806,10 @@ export function openGame(main, preset, remote, back, showResult, notifyRepost, g
         :'Не подкачивай. Игра продолжится, когда давление стабилизируется.'],
       ready:['Давление восстановлено','Игра продолжится с места паузы.',
         data.handy_armed || data.handy_resume_ready?'Продолжить с Handy':'Продолжить'],
-      lost:['Нет связи с Civet','Игра на паузе. После подключения проверь давление ещё раз.',
+      lost:['Нет связи с Civet',blindLost && data.civet_handy_lost
+        ?'Сначала восстанови Civet. Для игры с Handy подключи его повторно перед продолжением.':
+        blindLost?'После подключения нажми «Продолжить».':
+        'Игра на паузе. После подключения проверь давление ещё раз.',
         refillConnecting?'Подключаем…':'Переподключить Civet'],
       handy_stopping:['Останавливаем Handy','Дождись подтверждения остановки.'],
       handy_unconfirmed:['Остановка Handy не подтверждена','Проверь устройство и восстанови связь через меню Handy.'],

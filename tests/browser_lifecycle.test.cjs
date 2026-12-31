@@ -56,6 +56,8 @@ async function fixture(t,status,options={}) {
   };
   t.after(()=>{delete globalThis.Worker;delete globalThis.document;});
   async function remote(path,method,body){
+    if(path==='civet/calibration/profiles')return {profiles:[]};
+    if(path==='civet/calibration/sessions')return {sessions:[]};
     if(path==='browser/start')return {game:'id',lease:120,sensor:'device',token_seconds:300};
     attempts++;
     if(options.sync)return options.sync(body);
@@ -66,6 +68,17 @@ async function fixture(t,status,options={}) {
   const local=browserSession(remote,null,()=>null,()=>true,ble,()=>{},()=>{},text=>notices.push(text));
   return {local,sent,notices,fail(){rejectStart=true;},ended:()=>ended,attempts:()=>attempts,reset:()=>reset};
 }
+
+test('calibration lists are not replaced by a local sensor status',async t=>{
+  const run=await fixture(t,null);
+  await run.local.start({});
+  assert.deepEqual(await run.local.api('civet/calibration/profiles'),{profiles:[]});
+  assert.deepEqual(await run.local.api('civet/calibration/sessions'),{sessions:[]});
+  assert.equal(run.sent.includes('sensor'),false);
+  await run.local.api('civet');
+  assert.ok(run.sent.includes('sensor'));
+  await run.local.finish();
+});
 
 test('lost reservation stops ownership and unblocks the result screen',async t=>{
   const run=await fixture(t,409);

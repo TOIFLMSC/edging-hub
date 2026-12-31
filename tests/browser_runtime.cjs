@@ -181,6 +181,33 @@ async function run() {
     assert.equal(await button('P · Продолжить').isVisible(),true);
     await button('Завершить').click();
     await page.getByText('Game over · выбор игрока',{exact:true}).waitFor();
+    // A blind service run has no sensor menu. Restore its existing BLE link
+    // without showing values, choosing another device or unpausing the game.
+    await page.goto(url);
+    await button('Запустить').first().click();
+    await button('Перейти в игру').click();
+    await button('Civet').click();
+    await button('Подключить Civet по Bluetooth').click();
+    await page.getByText('Поток активен',{exact:true}).waitFor();
+    await page.getByLabel('Записывать давление Civet',{exact:true}).check();
+    await page.getByLabel('Сервисная сессия Civet',{exact:true}).check();
+    await page.getByLabel('Слепой контрольный прогон').check();
+    await button('Civet').click();
+    await button('Начать сессию').click();
+    await button('P · Пауза').click();
+    await button('P · Продолжить').waitFor();
+    assert.equal(await button('Civet').isVisible(),false);
+    assert.equal(await button('Handy').isVisible(),false);
+    await page.evaluate(()=>globalThis.civetBluetoothFixture.drop());
+    await button('Переподключить Civet').click({timeout:6000});
+    await until(()=>button('P · Продолжить').isEnabled());
+    assert.equal(await page.evaluate(()=>globalThis.civetBluetoothFixture.choices),1);
+    assert.equal(await button('Civet').isVisible(),false);
+    assert.equal(cloud.playing,false);
+    await button('P · Продолжить').click();
+    await button('P · Пауза').waitFor({timeout:6000});
+    await button('Завершить').click();
+    await page.getByText('Запись завершена',{exact:true}).waitFor();
     const serverState=await (await page.request.get(url+'/fixture/handy-cloud')).json();
     assert.ok(!serverState.paths.some(path=>['/hsp/play','/hsp/add'].includes(path)));
     assert.deepEqual(pageErrors,[]);

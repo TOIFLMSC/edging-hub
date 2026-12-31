@@ -159,6 +159,7 @@ export function civetPanel(api, button, getTicket, getGame, usesHandy, account,u
     q('[data-civet-mode-label]').hidden=service.checked;
     q('[data-wave-info]').hidden=activeGame || !service.checked;
     calibration.update(connected,activeGame,service.checked);
+    calibration.settings.hidden=Boolean(frame?.browser_local && activeGame);
     const reconnecting=browserMode && (local?bluetooth.local.status==='stale':data.state==='stale');
     scan.hidden=connected && !reconnecting;
     text(scan,reconnecting ? 'Переподключить' : browserMode ? 'Подключить Civet по Bluetooth' : 'Найти Civet');

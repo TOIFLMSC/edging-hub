@@ -167,8 +167,10 @@ class CivetRecordings:
     def _metadata(self, db, game_id):
         row = db.execute("SELECT * FROM recording WHERE game_id = ?", (game_id,)).fetchone()
         if row is not None:
+            first = db.execute("SELECT data FROM event WHERE game_id=? ORDER BY id LIMIT 1", (game_id,)).fetchone()
+            browser = first and json.loads(first[0]).get("clock") == "browser_monotonic_ns"
             return dict(kind="recording", schema_version=SCHEMA_VERSION, pressure_unit="kPa",
-                        clock="server_monotonic_ns", **dict(row))
+                        clock="browser_monotonic_ns" if browser else "server_monotonic_ns", **dict(row))
         return None
 
     async def metadata(self, game_id):

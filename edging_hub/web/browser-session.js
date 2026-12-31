@@ -244,6 +244,7 @@ export function browserSession(remote,account,ticket,audio,civet,draw,notice,lea
       return handy;
     }
     if(path==='civet/calibration/marker') return request('marker',{body:data});
+    if(method==='GET' && path.startsWith('civet/calibration/')) return remote(path,method,data,...args);
     if(path.startsWith('civet')){
       if(path==='civet/disconnect') await request('lost');
       else if(method!=='GET') throw Error('Измените настройки Civet перед запуском игры');

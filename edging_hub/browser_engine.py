@@ -241,6 +241,7 @@ class Engine:
 
     def view(self):
         frame = self.live.view(self.ticket)
+        frame['browser_handy'] = self.cloud is not None
         frame['repost_target'] = self.spec.get('target')
         return frame
 
@@ -284,6 +285,8 @@ class Engine:
         elif kind == 'signal':
             self.live.handy_signal(self.ticket, data['signal'])
         elif kind == 'stroke':
+            if not self.cloud:
+                raise ValueError("Handy не участвует в этой сессии")
             edits = StrokeRange.model_validate(data['stroke'])
             self.cloud.validate_stroke(edits)
             self.cloud.set_stroke(edits)
