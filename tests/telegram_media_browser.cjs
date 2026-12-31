@@ -8,7 +8,7 @@ const assert=require('node:assert/strict');
 const delay=ms=>new Promise(done=>setTimeout(done,ms));
 const python=process.platform==='win32'?'.venv/Scripts/python.exe':'.venv/bin/python';
 
-async function start(profile,overrides,slowHistory=false) {
+async function start(profile,overrides,slowHistory=false,invalidGif=false) {
   const listener=createServer();
   await new Promise(done=>listener.listen(0,'127.0.0.1',done));
   const port=listener.address().port;
@@ -17,6 +17,7 @@ async function start(profile,overrides,slowHistory=false) {
   const args=['tests/telegram_fixture.py',profile,String(port),'benchmark'];
   if (overrides) args.push('overrides');
   if (slowHistory) args.push('slow-history');
+  if (invalidGif) args.push('invalid-gif');
   const processHandle=spawn(python,args,{
     windowsHide:true,stdio:'inherit',env:{...process.env,PYTHONPATH:process.cwd()}
   });
@@ -465,6 +466,322 @@ async function checkNavigation(browser,profile) {
   }
 }
 
+async function checkTabletPlayback(browser,profile) {
+  const service=await start(profile,false,false,true);
+  const page=await browser.newPage({viewport:{width:1024,height:768},hasTouch:true,isMobile:true});
+  const errors=[];
+  page.on('pageerror',error=>errors.push(error.message));
+  try {
+    const {url}=service;
+    await page.addInitScript(()=>{
+      const AudioContext=globalThis.AudioContext;
+      globalThis.tabletClicks=0;
+      const sourceStart=globalThis.AudioBufferSourceNode.prototype.start;
+      globalThis.AudioBufferSourceNode.prototype.start=function(...args) {
+        globalThis.tabletClicks++;
+        return sourceStart.apply(this,args);
+      };
+      globalThis.AudioContext=class extends AudioContext {
+        constructor(options) {
+          super(options);
+          globalThis.tabletContext=this;
+        }
+      };
+      const video=globalThis.HTMLVideoElement.prototype;
+      const play=video.play;
+      const requestFrame=video.requestVideoFrameCallback;
+      video.requestVideoFrameCallback=function(callback) {
+        return requestFrame.call(this,(...args)=>{
+          if (this.dataset.testVideo==='1') return;
+          if (this.dataset.testVideo==='2') {
+            Object.defineProperty(this,'readyState',{configurable:true,value:1});
+            globalThis.setTimeout(()=>delete this.readyState,120);
+          }
+          callback(...args);
+        });
+      };
+      let videos=0;
+      globalThis.tabletAttempts=[];
+      const fetch=globalThis.fetch.bind(globalThis);
+      let gifOffers=0, brokenOffer;
+      globalThis.fetch=async (path,options)=>{
+        const response=await fetch(path,options);
+        if (path!=='/api/telegram/next' || response.headers.get('X-Media-Kind')!=='gif') return response;
+        const offer=response.headers.get('X-Offer');
+        if (++gifOffers===2) brokenOffer=offer;
+        if (offer!==brokenOffer) return response;
+        await response.body.cancel();
+        const body=new globalThis.ReadableStream({start(controller){controller.error(new TypeError('Transfer lost'));}});
+        return new globalThis.Response(body,{headers:response.headers});
+      };
+      video.play=function() {
+        if (this.dataset.telegramKind!=='video') return play.call(this);
+        if (!this.dataset.testVideo) this.dataset.testVideo=String(++videos);
+        globalThis.tabletAttempts.push([Number(this.dataset.testVideo),this.muted]);
+        if (!this.muted) return Promise.reject(new DOMException('Gesture required','NotAllowedError'));
+        if (this.dataset.testVideo==='1') return new Promise(()=>{});
+        return play.call(this);
+      };
+      const timer=globalThis.setTimeout.bind(globalThis);
+      globalThis.setTimeout=(fn,ms,...args)=>timer(fn,ms===10000 ? 500 : ms,...args);
+    });
+    const id=await configure(page,url,false);
+    await page.goto(url+'/#launch/'+id);
+    await page.getByRole('button',{name:'Перейти в игру',exact:true}).click();
+    await page.getByRole('button',{name:'Начать сессию',exact:true}).click();
+    await page.waitForFunction(()=>globalThis.tabletClicks>1);
+    const before=await page.evaluate(async()=>{
+      await globalThis.tabletContext.suspend();
+      return globalThis.tabletClicks;
+    });
+    await page.waitForFunction(count=>globalThis.tabletContext.state==='running' &&
+      globalThis.tabletClicks>count,before,{timeout:5000});
+    await page.waitForFunction(()=>globalThis.tabletAttempts.some(([video,muted])=>video===2 && muted),
+      null,{timeout:25000});
+    const unmute=page.getByRole('button',{name:'Включить звук видео',exact:true});
+    await unmute.waitFor();
+    assert.equal(await page.getByRole('button',{name:'Включить видео',exact:true}).isVisible(),false);
+    assert.deepEqual(await page.evaluate(()=>globalThis.tabletAttempts.slice(0,4)),
+      [[1,false],[1,true],[2,false],[2,true]]);
+    assert.ok(calls(profile,'read').includes(16));
+    assert.equal(calls(profile,'read').includes(15),false);
+    assert.ok(calls(profile,'read').includes(18));
+    assert.equal(calls(profile,'read').includes(17),false);
+    assert.ok(calls(profile,'download').includes(11));
+    assert.equal(calls(profile,'read').includes(11),false);
+    for (let attempt=0; attempt<25 && !calls(profile,'read').includes(19); attempt++) await delay(80);
+    assert.ok(calls(profile,'read').includes(19));
+    assert.deepEqual(errors,[]);
+    console.log('PASS Chrome tablet playback: muted autoplay, stalled video skipped, next media shown and audio recovered.');
+  } finally {
+    try {await page.close();} finally {await service.stop();}
+  }
+}
+
+// Exercise the actual player and browser decoders without a live session.
+async function playerPage(browser, files, settings={}) {
+  const page=await browser.newPage();
+  const errors=[];
+  page.on('pageerror',error=>errors.push(error.message));
+  page.setDefaultTimeout(5000);
+  await page.route('**/*',route=>{
+    const path=new URL(route.request().url()).pathname;
+    if (path==='/') return route.fulfill({contentType:'text/html',body:
+      '<link rel="stylesheet" href="/game.css"><main class="game-stage"><a data-telegram-link></a>'+
+      '<output></output><button></button><input value="50"></main>'});
+    if (['/game.css','/media.js','/gif-player.js'].includes(path))
+      return route.fulfill({path:join('edging_hub/web',path)});
+    return route.abort();
+  });
+  await page.goto('http://127.0.0.1/');
+  const fixtures=files.map(([kind,file])=>({kind,video:file.endsWith('.webm'),
+    bytes:readFileSync(join('tests/fixtures/media',file)).toString('base64')}));
+  await page.evaluate(async ({fixtures,settings})=>{
+    const win=globalThis;
+    const {TelegramPlayer}=await import('/media.js');
+    const stage=win.document.querySelector('main');
+    let lease={session:'test',ticket:'test',local:true,settings:{photo_seconds:5,gif_mode:'fixed',
+      gif_seconds:.25,video_mode:'full',...settings}};
+    const state=win.state={calls:[],shown:[],events:[],blocked:{}};
+    const player=win.player=new TelegramPlayer(stage,stage.querySelector('output'),stage.querySelector('button'),
+      stage.querySelector('input'),()=>0,()=>{},()=>{});
+    player.diagnostic=event=>state.events.push(event);
+    let running=true;
+    win.resume=()=>{running=true; player.update(lease,true);};
+    win.reconnect=changes=>{lease={...lease,...changes};player.update(lease,running);};
+    win.pause=()=>{running=false; player.update(lease,false);};
+    win.setInterval(()=>player.update(lease,running),100);
+    win.fetch=async (path,options)=>{
+      const name=path.split('/telegram/')[1];
+      const token=options.headers['X-Offer'];
+      state.calls.push({name,token,at:performance.now()});
+      const error=state.blocked[name];
+      if (error) {
+        delete state.blocked[name];
+        return new Response(JSON.stringify({detail:'Подождите'}),{status:429,headers:{
+          'Retry-After':String(error.seconds),...(error.retained?{'X-Offer-Retained':'1'}:{})}});
+      }
+      if (name==='shown') {
+        const index=Number(token.split('/')[0]);
+        state.shown.push(index);
+        state.count=Math.max(state.count||0,index+1);
+        return new Response(null,{status:204,headers:{'X-History-Count':state.count,'X-History-Index':index}});
+      }
+      if (name==='ready') return new Response(null,{status:204,headers:{'X-Media-Link':'/item/'+token}});
+      if (name==='release') return new Response(null,{status:204});
+      const index=name==='next'?state.count||0:Number(name.split('/')[1]);
+      if (!fixtures[index]) return new Response(null,{status:204});
+      const {kind,bytes,video}=fixtures[index];
+      const body=kind==='photo' ? await new Promise(resolve=>{
+        const canvas=win.document.createElement('canvas');
+        canvas.getContext('2d').fillRect(0,0,canvas.width,canvas.height);
+        canvas.toBlob(resolve);
+      }) : Uint8Array.from(win.atob(bytes),c=>c.charCodeAt(0));
+      return new Response(body,{headers:{'Content-Type':video?'video/webm':kind==='gif'?'image/gif':'image/png',
+        'X-Offer':index+'/'+state.calls.length,'X-Media-Kind':kind,'X-History-Count':state.count||0}});
+    };
+    win.resume();
+  },{fixtures,settings});
+  return {page,errors};
+}
+
+async function checkTicketChange(browser) {
+  const {page,errors}=await playerPage(browser,[['video','brief.webm'],['photo','short.gif']]);
+  try {
+    await page.waitForFunction(()=>globalThis.player.item?.confirmed);
+    await page.evaluate(()=>{
+      const {player,state}=globalThis;
+      state.first=player.item.node;
+      player.waitForRetry(player.run,{delay:2400});
+      state.until=player.wait.until;
+      globalThis.reconnect({ticket:'replacement'});
+    });
+    assert.ok(await page.evaluate(()=>{
+      const {player,state}=globalThis;
+      return player.hasFrame() && player.item.node===state.first && player.historyCount===1 &&
+        player.wait?.until===state.until && !player.repostable() && !state.first.paused;
+    }),'local ticket rotation must preserve playback and the flood deadline');
+    await page.waitForFunction(()=>globalThis.player.item?.index===1,null,{timeout:7000});
+    assert.deepEqual(await page.evaluate(()=>globalThis.state.shown),[0,1]);
+    assert.ok(await page.evaluate(()=>{
+      const {player}=globalThis;
+      const before=player.item.node;
+      globalThis.reconnect({session:'another-session',ticket:'new'});
+      return !before.isConnected && !player.historyCount && !player.hasFrame();
+    }));
+    assert.deepEqual(errors,[]);
+    console.log('PASS Chrome local ticket rotation preserves the current video, deadline and history.');
+  } finally {await page.close();}
+}
+
+async function checkReplayWait(browser) {
+  const photo=['photo','short.gif'];
+  const {page,errors}=await playerPage(browser,[photo,photo,photo]);
+  const shown=count=>page.waitForFunction(n=>globalThis.state.shown.length===n && globalThis.player.item.confirmed,count);
+  try {
+    await shown(1);
+    for (const [i,direction] of [1,1,-1,-1].entries()) {
+      await page.evaluate(d=>globalThis.player.navigate(d),direction);
+      await shown(i+2);
+    }
+    await page.evaluate(()=>{globalThis.state.blocked['replay/1']={seconds:18};});
+    await page.waitForFunction(()=>globalThis.state.calls.filter(c=>c.name==='replay/1').length===2,null,{timeout:7000});
+    await delay(250);
+    assert.match(await page.locator('output').innerText(),/18 с/);
+    assert.equal(await page.evaluate(()=>globalThis.player.repostable()?.index),0);
+    await page.waitForFunction(()=>globalThis.state.shown.length===6,null,{timeout:20000});
+    const {calls,shown:indices}=await page.evaluate(()=>globalThis.state);
+    const attempts=calls.filter(c=>c.name==='replay/1');
+    assert.equal(attempts.length,3);
+    assert.ok(attempts[2].at-attempts[1].at>=18000);
+    assert.deepEqual(indices,[0,1,2,1,0,1]);
+    assert.deepEqual(errors,[]);
+    console.log('PASS Chrome history: two steps back, timed replay, Retry-After 18.');
+  } finally {await page.close();}
+}
+
+async function checkContinuousPlayback(browser) {
+  for (const [kind,file,settings] of [
+    ['video','brief.webm',{}],['video','clip.webm',{video_mode:'limited',video_seconds:.25}],
+    ['gif','clip.webm',{}],['gif','short.gif',{}]
+  ]) {
+    const {page,errors}=await playerPage(browser,[[kind,file]],settings);
+    try {
+      await page.waitForFunction(()=>globalThis.player.item?.done);
+      const playing=await page.evaluate(()=>{
+        const item=globalThis.player.item;
+        return item.gif ? item.gif.running : !item.node.paused && item.node.loop;
+      });
+      assert.ok(playing,kind+' '+file+' stopped before its replacement');
+      await page.evaluate(()=>globalThis.pause());
+      assert.ok(await page.evaluate(()=>{
+        const item=globalThis.player.item;
+        return item.gif ? !item.gif.running : item.node.paused;
+      }));
+      await page.evaluate(()=>globalThis.resume());
+      await page.waitForFunction(()=>{
+        const item=globalThis.player.item;
+        return item.gif ? item.gif.running && item.gif.index>1 : !item.node.paused && item.node.currentTime>0;
+      });
+      assert.deepEqual(await page.evaluate(()=>globalThis.state.shown),[0]);
+      assert.deepEqual(errors,[]);
+    } finally {await page.close();}
+  }
+  console.log('PASS Chrome continuous playback: ended and limited video, GIF video and canvas, pause/resume.');
+}
+
+async function checkReadyWait(browser) {
+  const photo=['photo','short.gif'];
+  for (const retained of [true,false]) {
+    const {page,errors}=await playerPage(browser,[photo,photo]);
+    try {
+      await page.waitForFunction(()=>globalThis.player.incoming?.decoded);
+      await page.evaluate(keep=>{
+        const {state,player}=globalThis;
+        state.blocked.ready={seconds:2,retained:keep};
+        state.old=player.item.token;
+        player.navigate(1);
+      },retained);
+      await page.waitForFunction(()=>globalThis.player.wait);
+      assert.equal(await page.evaluate(()=>globalThis.player.repostable()?.token===globalThis.state.old),true);
+      await page.evaluate(()=>globalThis.pause());
+      await delay(2100);
+      assert.deepEqual(await page.evaluate(()=>globalThis.state.shown),[0]);
+      await page.evaluate(()=>globalThis.resume());
+      await page.waitForFunction(()=>globalThis.state.shown.length===2);
+      const {calls,shown,events}=await page.evaluate(()=>globalThis.state);
+      const ready=calls.filter(call=>call.name==='ready');
+      assert.equal(ready.length,3);
+      assert.equal(ready[1].token===ready[2].token,retained);
+      assert.ok(ready[2].at-ready[1].at>=2000);
+      assert.equal(calls.filter(call=>call.name==='next' && call.at<ready[2].at).length,retained?2:3);
+      assert.deepEqual(shown,[0,1]);
+      assert.deepEqual(events.filter(event=>event.operation==='wait').map(event=>event.outcome),['start','ok']);
+      assert.equal(events.filter(event=>event.operation==='frame' && event.outcome==='ok').length,2);
+      assert.ok(events.every(event=>event.component==='player' && Number.isInteger(event.elapsed_ms) &&
+        typeof event.value==='number' && Object.keys(event).length===5));
+      assert.deepEqual(errors,[]);
+    } finally {await page.close();}
+  }
+  console.log('PASS Chrome ready: retained and expired offers, pause during Retry-After, one receipt per frame.');
+}
+
+async function checkVideoHandoff(browser) {
+  const clip=['video','clip.webm'];
+  const {page,errors}=await playerPage(browser,[clip,clip],{video_mode:'limited',video_seconds:.6});
+  try {
+    await page.waitForFunction(()=>globalThis.player.item?.confirmed);
+    await page.evaluate(()=>{
+      const win=globalThis;
+      const {player,state}=win;
+      const original=win.HTMLVideoElement.prototype.requestVideoFrameCallback;
+      win.HTMLVideoElement.prototype.requestVideoFrameCallback=function(callback) {
+        return original.call(this,(...args)=>{state.deliver=()=>callback(...args);});
+      };
+      state.old=player.item.token;
+      state.overlap=false;
+      const sample=()=>{
+        const nodes=[...win.document.querySelectorAll('video')];
+        state.overlap ||= nodes.filter(node=>!node.muted && !node.paused).length>1;
+        win.requestAnimationFrame(sample);
+      };
+      sample();
+    });
+    await page.waitForFunction(()=>globalThis.state.deliver);
+    assert.ok(await page.evaluate(()=>{
+      const {player,state}=globalThis;
+      return player.repostable()?.token===state.old && !player.previous.node.paused &&
+        player.item.node.classList.contains('pending-frame') && player.item.node.muted;
+    }));
+    await page.evaluate(()=>globalThis.state.deliver());
+    await page.waitForFunction(()=>globalThis.player.item?.confirmed && globalThis.player.item.index===1);
+    assert.ok(await page.evaluate(()=>!globalThis.state.overlap && !globalThis.player.item.node.muted));
+    assert.deepEqual(await page.evaluate(()=>globalThis.state.shown),[0,1]);
+    assert.deepEqual(errors,[]);
+  } finally {await page.close();}
+  console.log('PASS Chrome video handoff: old frame and repost target until first frame, no overlapping audio.');
+}
+
 async function run() {
   mkdirSync('audit',{recursive:true});
   const profile=mkdtempSync(resolve('audit/browser-telegram-media-'));
@@ -472,9 +789,18 @@ async function run() {
   for(const folder of folders) mkdirSync(join(profile,folder));
   const browser=await chromium.launch({channel:'chrome',headless:true});
   try {
+    if (process.argv.includes('--ticket-only')) {await checkTicketChange(browser); return;}
+    if (process.argv.includes('--replay-wait-only')) {await checkReplayWait(browser); return;}
+    if (process.argv.includes('--continuous-only')) {
+      await checkContinuousPlayback(browser);
+      await checkReadyWait(browser);
+      await checkVideoHandoff(browser);
+      return;
+    }
     const repostOnly=process.argv.includes('--repost-only');
     if (repostOnly) { await checkReposts(browser,profile); return; }
-    if (process.argv.includes('--navigation-only')) {await checkNavigation(browser,profile); return;}
+    if (process.argv.includes('--navigation-only')) {await checkNavigation(browser,profile); return; }
+    if (process.argv.includes('--tablet-only')) {await checkTabletPlayback(browser,profile); return;}
     const result=[];
     for(const mode of folders) result.push(await measure(browser,join(profile,mode),mode));
     assert.ok(result[1].firstFrameMs<result[0].firstFrameMs,JSON.stringify(result));
@@ -486,6 +812,14 @@ async function run() {
     const navigation=join(profile,'navigation');
     mkdirSync(navigation);
     await checkNavigation(browser,navigation);
+    const tablet=join(profile,'tablet');
+    mkdirSync(tablet);
+    await checkTabletPlayback(browser,tablet);
+    await checkTicketChange(browser);
+    await checkContinuousPlayback(browser);
+    await checkReadyWait(browser);
+    await checkVideoHandoff(browser);
+    await checkReplayWait(browser);
   } finally {await browser.close();}
 }
 

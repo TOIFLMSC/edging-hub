@@ -140,7 +140,7 @@ class FakeTelegram:
 
 
 class BenchmarkTelegram(FakeTelegram):
-    def __init__(self, profile, *, overrides=False):
+    def __init__(self, profile, *, overrides=False, invalid_gif=False):
         super().__init__(profile)
         directory = Path(__file__).parent / 'fixtures/media'
         self.files = {
@@ -158,6 +158,9 @@ class BenchmarkTelegram(FakeTelegram):
             self.files[20] = self.picture()
             metas[-1] = (19, None, 'video', .534, 'video/webm')
             metas.append((20, None, 'photo', 0, 'image/jpeg'))
+        if invalid_gif:
+            self.files[11] = b'GIF89a'
+            metas.insert(0, (11, None, 'gif', 0, 'image/gif'))
         self.data[PEER] = [Media(*meta, size=len(self.files[meta[0]]), identity=meta[0],
                                 link=f"https://t.me/c/111/{meta[0]}" + ("?single" if meta[1] else ""))
                            for meta in metas]
@@ -165,7 +168,7 @@ class BenchmarkTelegram(FakeTelegram):
     async def download(self, peer, message, stream, *, expected_account, expected_item=None):
         assert expected_account == self.owner
         self.record('download', peer, message)
-        await asyncio.sleep({12: .8, 13: 2.7, 14: .55, 15: 1.6, 16: .45, 17: .65, 18: .45, 19: .6, 20: .3}[message])
+        await asyncio.sleep({11: .3, 12: .8, 13: 2.7, 14: .55, 15: 1.6, 16: .45, 17: .65, 18: .45, 19: .6, 20: .3}[message])
         stream.write(self.files[message])
 
 
@@ -178,7 +181,7 @@ if __name__ == "__main__":
     # This Chrome suite measures Telegram and the browser. The Windows audio
     # measurement runs separately and opens the actual endpoint.
     profile = Path(sys.argv[1])
-    transport = (BenchmarkTelegram(profile, overrides='overrides' in sys.argv[3:])
+    transport = (BenchmarkTelegram(profile, overrides='overrides' in sys.argv[3:], invalid_gif='invalid-gif' in sys.argv[3:])
                  if 'benchmark' in sys.argv[3:] else FakeTelegram(profile))
     database = profile / "browser.db"
     if 'forwards' in sys.argv[3:]:

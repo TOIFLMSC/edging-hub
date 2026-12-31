@@ -19,6 +19,7 @@ from urllib.request import urlopen
 
 
 DATABASE = Path('hub.sqlite3')
+CIVET_DATABASE = Path('hub.civet.sqlite3')
 SESSION = Path('telegram/user.session')
 TELEGRAM_CONFIG = Path('telegram/application.json')
 EMPTY = Path('empty-profile')
@@ -27,7 +28,8 @@ ACCOUNTS_MARKER = Path('accounts-initialized')
 ADMIN_SETUP = Path('admin-setup.code')
 PROFILES = Path('profiles')
 HANDY_CREDENTIAL = Path('/etc/pull-cd/edging-hub/handy-credential.json')
-PROFILE_FILES = (DATABASE, TELEGRAM_CONFIG, SESSION)
+PROFILE_FILES = (DATABASE, CIVET_DATABASE, TELEGRAM_CONFIG, SESSION)
+PROFILE_DATABASES = (DATABASE, CIVET_DATABASE, SESSION)
 PROFILE_ID = re.compile(r'[0-9a-f]{32}')
 SIDECARS = ('-wal', '-shm', '-journal')
 PROFILE_TABLES = {2: ('presets', 'settings', 'games', 'game_events', 'game_commands'),
@@ -163,6 +165,8 @@ def verify_profile(folder, *, integrity):
     if DATABASE not in available:
         raise ValueError('Edging Hub database is missing')
     verify_database(folder / DATABASE, integrity=integrity)
+    if CIVET_DATABASE in available:
+        verify_database(folder / CIVET_DATABASE, ('recording', 'event'), integrity=integrity)
     if TELEGRAM_CONFIG in available:
         config = json.loads((folder / TELEGRAM_CONFIG).read_bytes())
         if (not isinstance(config, dict) or type(config.get('api_id')) is not int
@@ -215,7 +219,7 @@ def recover_live_profile(folder):
     profiles = (folder, *(folder / PROFILES / profile for profile in sorted(existing)))
     for profile in profiles:
         files = profile_files(profile)
-        for relative in (DATABASE, SESSION):
+        for relative in PROFILE_DATABASES:
             if relative in files:
                 recover_hot_journal(profile / relative)
 
@@ -227,7 +231,7 @@ def offline_snapshot_source(data, destination, recover):
         return
     checked_path(data, directory=True)
     profiles = (Path(), *(PROFILES / profile for profile in sorted(profile_entries(data))))
-    databases = (REGISTRY, *(profile / name for profile in profiles for name in (DATABASE, SESSION)))
+    databases = (REGISTRY, *(profile / name for profile in profiles for name in PROFILE_DATABASES))
     if not any(checked_path(data / path.with_name(path.name + '-journal')) for path in databases):
         yield data
         return

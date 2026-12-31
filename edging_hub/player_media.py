@@ -1,5 +1,6 @@
 """Controller-only, short-lived offers. Downloading or preparing a frame is read-only."""
 import asyncio
+from functools import wraps
 import os
 import sqlite3
 from time import monotonic
@@ -14,7 +15,36 @@ from .cache import NoDiskSpace
 from .media_queue import needs_video_probe
 from .prefetch import Offer
 from .telegram import TelegramError
+from .telegram_metrics import diagnostic_metric
 from .video import video_duration
+
+
+def measure_media(operation):
+    """One outcome per HTTP operation, including restore failures and stale requests."""
+    def decorate(handler):
+        @wraps(handler)
+        async def measured(*args, **kwargs):
+            start = monotonic()
+            status = 500
+            try:
+                response = await handler(*args, **kwargs)
+                status = response.status_code
+                return response
+            except (TelegramError, HTTPException) as exc:
+                status = exc.status if isinstance(exc, TelegramError) else exc.status_code
+                raise
+            finally:
+                if status == 429:
+                    outcome = "retry"  # Only the transport can distinguish remote flood from local cooldown.
+                elif status == 202:
+                    outcome = "pending"
+                elif status < 400:
+                    outcome = "ok"
+                else:
+                    outcome = "invalid" if status < 500 else "error"
+                diagnostic_metric("telegram", operation, outcome, (monotonic() - start) * 1000)
+        return measured
+    return decorate
 
 
 class VisibleFrame(BaseModel):
@@ -81,7 +111,7 @@ def player_media_router(live, telegram, delivery, buffer):
             preset, _, _ = live.store.play_config(preset_id)
         except KeyError:
             raise HTTPException(404, 'Генератор не найден') from None
-        if not preset.media.sources or not preset.media.formats:
+        if (not buffer.diagnostic and not preset.media.sources) or not preset.media.formats:
             return dict(ready=0, planned=0, message=None, playable=False)
         account = await telegram.account()
         if not account:
@@ -97,7 +127,7 @@ def player_media_router(live, telegram, delivery, buffer):
     async def bind(request):
         async with lock:
             game, ticket = controller(request)
-            if not live.media.sources or not live.media.formats:
+            if (not buffer.diagnostic and not live.media.sources) or not live.media.formats:
                 return None
             account = await telegram.account()
             controller(request)
@@ -113,6 +143,7 @@ def player_media_router(live, telegram, delivery, buffer):
             return identity
 
     @router.post("/next")
+    @measure_media("next")
     async def next_media(request: Request):
         nonlocal replay_intent
         old_intent = replay_intent
@@ -136,10 +167,12 @@ def player_media_router(live, telegram, delivery, buffer):
                     return JSONResponse(buffer.status(), status_code=202, headers={
                         'Cache-Control': 'no-store', 'X-History-Count': str(len(buffer.history))})
             if regular_offer and (response := await media_file(request, offer)):
+                diagnostic_metric("telegram", "cache", "hit")
                 return response
             await asyncio.sleep(.025)
 
     @router.post("/replay/{index}")
+    @measure_media("replay")
     async def replay(request: Request, index: int):
         nonlocal replay_intent
         identity = await bind(request)
@@ -180,13 +213,18 @@ def player_media_router(live, telegram, delivery, buffer):
     async def restore(request, queue, offer, key):
         item = offer.item
         deadline = monotonic() + 5
+        first = True
         while True:
             async with lock:
                 current(request)
                 matches(offer.token)
                 if item.size > queue.file_limit:
                     raise HTTPException(409, "Лимит файла изменился")
-                if path := buffer.cache.ready(key, item):
+                path = buffer.cache.ready(key, item)
+                if first:
+                    diagnostic_metric("telegram", "cache", "hit" if path else "miss")
+                    first = False
+                if path:
                     buffer.cache.pin(key)
                     offer.pinned = True
                     break
@@ -214,6 +252,12 @@ def player_media_router(live, telegram, delivery, buffer):
                 raise HTTPException(404, "Не удалось определить длительность видео") from exc
             if offer.duration > queue.settings.video_limit:
                 raise HTTPException(404, "Видео превышает лимит длительности")
+
+    def skip_in_plan():
+        try:
+            buffer.skip()
+        except sqlite3.OperationalError as exc:
+            raise HTTPException(503, "Хранилище временно недоступно") from exc
 
     async def media_file(request, offer):
         async with lock:
@@ -247,21 +291,24 @@ def player_media_router(live, telegram, delivery, buffer):
             async with lock:
                 current(request)
                 if buffer.queue.offer is offer:
-                    buffer.defer()
+                    skip_in_plan()
             return None
 
     @router.post("/ready")
+    @measure_media("ready")
     async def ready(request: Request):
         async with lock:
             offer = matches(current(request))
             queue = buffer.queue
         try:
-            unread = offer.replay_index is not None or await queue.unread(offer.peer, offer.item)
-            item = (await telegram.attachment(offer.peer, offer.item.id, expected_account=queue.account)
-                    if unread else None)
+            unread, item = await queue.check_attachment(offer.peer, offer.item, replay=offer.replay_index is not None)
         except TelegramError as exc:
             async with lock:
                 matches(current(request))
+                if exc.status == 429 and offer.pinned and offer.ready_at is None and buffer.cache.ready(
+                        buffer.file_key(offer.peer, offer.item), offer.item):
+                    return JSONResponse({"detail": str(exc)}, status_code=429, headers={
+                        "Retry-After": str(exc.retry_after or 1), "X-Offer-Retained": "1", "Cache-Control": "no-store"})
                 buffer.defer(exc)
             raise
         async with lock:
@@ -284,8 +331,12 @@ def player_media_router(live, telegram, delivery, buffer):
     @router.post("/defer")
     async def defer(request: Request):
         async with lock:
-            matches(current(request))
-            buffer.defer()
+            offer = matches(current(request))
+            if offer.shown_at is not None:
+                raise HTTPException(409, "Показ уже подтверждается")
+            # A browser-side failure should not keep the head of this source
+            # blocked. Skipping updates the plan without recording a display.
+            skip_in_plan()
             return Response(status_code=204)
 
     @router.post("/shown")
@@ -305,7 +356,8 @@ def player_media_router(live, telegram, delivery, buffer):
                 index = buffer.confirm(live.game.id, offer.shown_at)
             except sqlite3.OperationalError as exc:
                 raise HTTPException(503, "Хранилище временно недоступно") from exc
-            delivery.wake.set()
+            if not buffer.diagnostic:
+                delivery.wake.set()
             return viewing_position(index)
 
     def viewing_position(index):
@@ -326,7 +378,8 @@ def player_media_router(live, telegram, delivery, buffer):
                     buffer.skip()
                 else:
                     buffer.confirm(live.game.id, offer.shown_at)
-                    delivery.wake.set()
+                    if not buffer.diagnostic:
+                        delivery.wake.set()
             except sqlite3.OperationalError as exc:
                 raise HTTPException(503, "Хранилище временно недоступно") from exc
             return Response(status_code=204)
@@ -335,6 +388,8 @@ def player_media_router(live, telegram, delivery, buffer):
     async def repost(request: Request, body: Repost):
         async with lock:
             token = current(request)
+            if buffer.diagnostic:
+                raise HTTPException(403, "Репосты отключены в диагностике")
             receipt = buffer.repost_receipt(token, body.clicked_at)
             target = live.repost_target
             if live.repost_locked() or not receipt or not buffer.valid_repost_frame(receipt):

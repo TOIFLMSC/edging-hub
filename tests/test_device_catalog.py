@@ -14,6 +14,33 @@ from edging_hub.store import Store
 from cloud_handy_fixture import MockCloud
 
 
+def test_civet_catalog_persists_only_preference_and_respects_profile_access(tmp_path):
+    accounts = Accounts.prepare(tmp_path)
+    origin = "http://localhost"
+    path = "/api/devices/civet"
+    owner = accounts.user("admin")
+    db = accounts.profile_path(owner) / "hub.sqlite3"
+    with TestClient(create_account_app(accounts), base_url=origin, headers={"Origin": origin}) as client:
+        assert client.put(path, json={"enabled": True}).status_code == 401
+        assert client.post("/api/auth/activate", json={
+            "username": "admin", "code": accounts.setup_file.read_text().strip(), "password": "fixture owner password",
+        }).is_success
+        assert client.get("/api/devices").json()["civet"] == {"saved": False, "enabled": False}
+        assert client.put(path, json={"enabled": True, "id": "raw-id"}).status_code == 422
+        assert client.put(path, json={"enabled": True}).is_success
+        assert Store(db).civet_device() == {"saved": True, "enabled": True}
+        assert client.put(path, json={"enabled": False}).is_success
+        assert Store(db).civet_device() == {"saved": True, "enabled": False}
+        assert client.request("DELETE", path, json={}).is_success
+        assert not Store(db).civet_device()["saved"]
+        _, code = accounts.add("other")
+        assert client.post("/api/auth/activate", json={
+            "username": "other", "code": code, "password": "fixture member password",
+        }).is_success
+        assert client.get("/api/devices").json()["civet"] is None
+        assert client.put(path, json={"enabled": True}).status_code == 403
+
+
 def test_device_catalog_migrates_saved_handy_and_independent_settings(tmp_path):
     accounts = Accounts.prepare(tmp_path)
     owner = accounts.user("admin")

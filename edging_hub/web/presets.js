@@ -3,6 +3,8 @@ import {editor, el, formats} from './editor.js';
 import {telegramPicker, readNotice} from './telegram-picker.js';
 import {telegramSettings} from './telegram-account.js';
 import {handyPanel} from './handy.js';
+import {civetJournal} from './civet-journal.js';
+import {civetDevice} from './civet-device.js';
 import {accountPage, showGateStatus, showSignIn, usersPage} from './account.js';
 
 const gate = document.querySelector('#account-gate');
@@ -20,8 +22,9 @@ const serializeAuth=action=>navigator.locks ? navigator.locks.request('edging-hu
 const expiredNotice='Сеанс завершён. Войдите снова.';
 const span = pair => pair[0] === pair[1] ? String(pair[0]) : pair.join('–');
 
-async function request(path, method='GET', data, revision, signal, username) {
+async function request(path, method='GET', data, revision, signal, username, permit) {
   const headers = {};
+  if (permit && (path==='browser/start' || path==='browser/sync')) headers['X-Diagnostic-Lab']=permit;
   if (data) headers['Content-Type']='application/json';
   if (revision) headers['If-Match']=String(revision);
   if (username) headers['X-Edging-Hub-Account']=username;
@@ -45,6 +48,7 @@ function clearProfile(resetRoute = true) {
   shell.hidden=true;
   closeGame?.();
   closeGame=null;
+  civetDevice.setAccount(null);
   transition++;
   profile?.controller.abort();
   profile=null;
@@ -74,14 +78,14 @@ function loginPage(setupRequired, notice) {
   }});
 }
 
-async function profileRequest(session,path,method,data,revision,signal) {
+async function profileRequest(session,path,method,data,revision,signal,permit) {
   const ownSignal=session.controller.signal;
   ownSignal.throwIfAborted();
   try {
     const requestSignal=signal ? AbortSignal.any([signal,ownSignal]) : ownSignal;
     const send=()=>{
       requestSignal.throwIfAborted();
-      return request(path,method,data,revision,requestSignal,session.account?.username);
+      return request(path,method,data,revision,requestSignal,session.account?.username,permit);
     };
     const result=await (path==='auth/password' ? serializeAuth(send) : send());
     ownSignal.throwIfAborted();
@@ -106,6 +110,14 @@ function openProfile(account, keepRoute = false) {
   const key=account ? crypto.getRandomValues(new Uint32Array(4)).join('.') : 'local';
   const session={account,controller,key,api:(...args)=>profileRequest(session,...args)};
   profile=session;
+  civetDevice.setAccount(account?.admin ? account : null);
+  if (civetDevice.remembered) {
+    session.restore=session.api('devices').then(({civet})=>{
+      if (profile!==session || civetDevice.state!=='disconnected') return;
+      if (!civet?.saved) civetDevice.forget();
+      else if (civet.enabled) return civetDevice.restore();
+    }).catch(()=>false);
+  }
   accountNav.hidden=!account;
   usersNav.hidden=!account?.admin;
   gate.hidden=true;
@@ -206,7 +218,7 @@ function page(title, route='library') {
   window.scrollTo(0,0);
 }
 
-const views=new Set(['library','launch','editor','ready','history','result','settings','account','users']);
+const views=new Set(['library','launch','editor','ready','history','result','settings','account','users','diagnostic']);
 function routeFromLocation() {
   const [view,id]=location.hash.slice(1).split('/');
   return views.has(view) ? {view,id} : {view:'library'};
@@ -267,6 +279,9 @@ function library(items,active,message='') {
   page('Генераторы');
   const create = markFocus(button('Создать генератор',()=>navigate({view:'editor',id:'new'}),true),'create');
   heading('Генераторы',items.length ? create : null);
+  if (active.diagnostics && profile.account?.admin) {
+    main.append(actions(button('Диагностика Stage',()=>navigate({view:'diagnostic'}))));
+  }
   const running=items.find(item=>item.id===active.preset);
   if (running) {
     const finish=button('Завершить сессию',async()=>{
@@ -365,6 +380,15 @@ function preview(item) {
   const launch=markFocus(button('Перейти в игру',()=>navigate({view:'ready',id:item.id}),true),'play:'+item.id);
   const start=el('div',undefined,'launch-start');
   start.append(estimate,launch);
+  if (civetDevice.state==='connected') {
+    const label=el('label',undefined,'toggle');
+    const sensor=Object.assign(el('input'),{type:'checkbox',checked:true});
+    label.append(sensor,'Использовать Civet');
+    start.append(label);
+    launch.addEventListener('click',()=>{
+      if(profile)profile.civetChoice={preset:item.id,selected:sensor.checked};
+    });
+  }
   if (item.media.sources.length) {
     const notice=el('p',readNotice,'source-notice');
     notice.id='launch-read-notice';
@@ -421,6 +445,8 @@ function ready(item) {
   const session=profile;
   const {api}=session;
   const instance=transition;
+  const useCivet=session.civetChoice?.preset===item.id ? session.civetChoice.selected : civetDevice.state==='connected';
+  session.civetChoice=null;
   page('Перед стартом','ready');
   closeGame=openGame(main,item,api,()=>backTo({view:'launch',id:item.id}),async id=>{
     const result=await api('history/'+id);
@@ -430,20 +456,31 @@ function ready(item) {
   },(message,failed)=>{
     if (profile===session) notifyRepost(message,failed);
   },handy=>durationEstimate(api,item,handy),session.account && {
-    username:session.account.username,check:()=>checkSession(session)
+    username:session.account.username,check:()=>checkSession(session),useCivet
   });
 }
 function historyPage(games) {
+  const {api}=profile;
   page('Журнал','history');
   heading('Журнал');
   if (!games.length) main.append(el('p','Завершённых сессий пока нет.','empty'));
   for (const game of games) {
     const card=el('article',undefined,'card');
     const seconds=Math.floor(game.elapsed);
-    card.append(el('h2',game.preset),el('p',Math.floor(seconds/60)+' мин '+seconds%60+' с'),
+    card.append(el('h2',game.preset+(game.civet_mode==='service'?' · Сервисная сессия':'')),
+      el('p',Math.floor(seconds/60)+' мин '+seconds%60+' с'),
       markFocus(button('Открыть сессию',()=>navigate({view:'result',id:game.id})),'result:'+game.id));
     main.append(card);
   }
+  const recordings=el('div');
+  main.append(recordings);
+  api('civet/recordings').then(incomplete=>{
+    for (const item of incomplete) {
+      if (!games.some(game=>game.id===item.game_id)) recordings.append(civetJournal(item.game_id,api,{incomplete:true}));
+    }
+  }).catch(err=>{
+    if (err.status!==404) recordings.append(el('p','Не удалось загрузить отдельные записи Civet.'));
+  });
 }
 function settingsPage() {
   const {api}=profile;
@@ -518,11 +555,23 @@ function settingsPage() {
 }
 async function loadView({view,id},message,result) {
   const {api,account}=profile;
+  if (['account','launch','ready','diagnostic'].includes(view)) await profile.restore;
+  if (view==='diagnostic') {
+    if (!account?.admin) return null;
+    const session=profile;
+    const status=await api('diagnostic');
+    const {openLab}=await import('./diagnostic_lab.js');
+    return ()=>{
+      page('Диагностика Stage','diagnostic');
+      closeGame=openLab(main,status,api,{username:account.username,check:()=>checkSession(session)},
+        ()=>navigate({view:'library'},{replace:true}),()=>navigate({view:'diagnostic'},{replace:true}));
+    };
+  }
   if (view==='account') {
     if (!account) return null;
     return ()=>{
       page('Мой аккаунт','account');
-      accountPage(main,account,api,heading,logout);
+      closeGame=accountPage(main,account,api,heading,logout);
     };
   }
   if (view==='users') {
@@ -551,7 +600,7 @@ async function loadView({view,id},message,result) {
       const fromHistory=history.state?.from==='#history';
       page('Итог',fromHistory?'history':'library');
       main.append(sessionReport(snapshot,()=>backTo({view:fromHistory?'history':'library'}),
-        fromHistory?'К журналу':'К генераторам'));
+        fromHistory?'К журналу':'К генераторам'),civetJournal(id,api));
     };
   }
   if (view==='editor' && id==='new') {

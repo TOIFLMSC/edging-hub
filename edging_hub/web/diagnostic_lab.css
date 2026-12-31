@@ -1,0 +1,29 @@
+.diagnostic-form {max-width:680px}
+.diagnostic-form [data-lab-queue],.diagnostic-stage .lab-plan {text-align:left;padding-left:24px}
+.diagnostic-form [data-lab-queue] li {padding:5px 0;border-bottom:1px solid var(--line)}
+.diagnostic-form [data-lab-queue] li span {display:inline-block;vertical-align:middle;width:calc(100% - 94px)}
+.diagnostic-form [data-lab-queue] button {padding:6px 10px}
+.diagnostic-form [data-lab-queue] + .choices {margin-top:16px}
+.diagnostic-stage .lab-consent {display:flex;justify-content:center;margin:12px auto}
+.diagnostic-stage .lab-stop {border-color:#ec9c86;color:#ffd0bf;font-weight:650;min-height:44px;grid-row:1}
+.diagnostic-stage[data-lab-series] .game-center {width:min(500px,calc(100% - 24px));max-height:calc(100% - 168px);overflow:auto}
+.diagnostic-stage[data-lab-series] .lab-plan {font-size:14px;color:var(--muted);margin:8px auto;max-width:320px}
+.diagnostic-stage[data-lab-series] .lab-progress {overflow-wrap:anywhere}
+.diagnostic-stage[data-lab-automatic][data-ready] [data-primary] {visibility:hidden}
+.diagnostic-stage:not([data-lab-civet]) [data-open-civet],
+.diagnostic-stage:not([data-lab-handy]) [data-open-handy],
+.diagnostic-stage [data-civet-service-label],.diagnostic-stage [data-civet-recording-label],
+.diagnostic-stage [data-repost],.diagnostic-stage .marker-controls,
+.diagnostic-stage [data-telegram-link],.diagnostic-stage [data-file] {display:none!important}
+.diagnostic-report {overflow:auto}
+.diagnostic-report table {border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+.diagnostic-report :is(th,td) {text-align:right;border-bottom:1px solid var(--line);padding:9px 6px}
+.diagnostic-report :is(th,td):first-child {text-align:left;overflow-wrap:anywhere}
+.diagnostic-report details {margin-top:18px}
+.diagnostic-report details > summary {cursor:pointer}
+.diagnostic-report button.primary {margin-top:16px}
+.diagnostic-report pre {white-space:pre-wrap;overflow-wrap:anywhere}
+@media (max-width:640px) {
+  .diagnostic-form .field {grid-template-columns:1fr;gap:6px}
+  .diagnostic-stage[data-lab-series] .lab-progress {max-width:115px}
+}

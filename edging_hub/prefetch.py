@@ -12,7 +12,10 @@ from .cache import MIB, NoDiskSpace
 from .gif import cycle_seconds
 from .media_queue import MediaQueue, needs_video_probe
 from .telegram import Media, TelegramError
+from .telegram_diagnostics import DiagnosticPlan, DiagnosticTelegram
 from .telegram_errors import SourceUnavailable
+from .telegram_metrics import diagnostic_metric
+from .telegram_rpc import background_rpc
 from .video import video_duration
 
 
@@ -66,7 +69,12 @@ class DownloadDelay:
 
 class Prefetch:
     def __init__(self, telegram, store, cache):
+        self.diagnostic = isinstance(telegram, DiagnosticTelegram)
+        if self.diagnostic:
+            store = DiagnosticPlan(store.settings)
         self.telegram, self.store, self.cache = telegram, store, cache
+        self.transfer_seconds = 0.
+        self.last_coverage = None
         self.queue = self.identity = None
         self.queue_preset = None
         self.pending_file_limit = None
@@ -98,10 +106,13 @@ class Prefetch:
         return sha256(repr(value).encode()).hexdigest()
 
     def prepare(self, account, preset, settings):
+        if self.diagnostic:
+            settings = self.telegram.media(settings)
         file_limit = self.store.settings().media_file_limit_mib * MIB
         key = self.key(account, preset, settings, file_limit)
         self.ready_at = monotonic() + 90
         if self.queue and self.queue.plan_key == key:
+            self.queue.settings = settings
             return
         if self.planner:
             self.planner.cancel()
@@ -111,6 +122,8 @@ class Prefetch:
             self.cache.cancel_unleased(self.cache.large)
         self.queue = MediaQueue(self.telegram, self.store, account, settings, plan_key=key, file_limit=file_limit)
         self.queue_preset = preset
+        self.transfer_seconds = 0.
+        self.last_coverage = None
         self.pending_file_limit = None
         self.failed.clear()
         self.recheck_at.clear()
@@ -217,6 +230,37 @@ class Prefetch:
                 seen.add(peer)
                 yield peer, item
 
+    def planned_seconds(self, key, item):
+        settings = self.queue.settings
+        if item.kind == "photo":
+            return settings.photo_seconds
+        if item.kind == "gif":
+            return (settings.gif_seconds if settings.gif_mode == "fixed"
+                    else max(settings.gif_min_seconds, item.duration))
+        duration = self.queue.durations.get(key, item.duration)
+        return min(duration, settings.video_seconds) if settings.video_mode == "limited" else duration
+
+    def buffered(self, batch):
+        # Only count the contiguous playable prefix. Never let a cached tail
+        # hide a missing head, or a file currently offered to the browser.
+        seconds, count = 0., 0
+        for peer, item in batch:
+            key = self.file_key(peer, item)
+            if self.waiting(key) or not self.ready(key, item):
+                break
+            offer = self.queue.offer
+            if offer and offer.replay_index is None and (peer, item) == (offer.peer, offer.item):
+                continue
+            seconds += self.planned_seconds(key, item)
+            count += 1
+        target = min(120., 30. + 4 * self.transfer_seconds)
+        coverage = (seconds, round(target, 1))
+        if coverage != self.last_coverage:
+            self.last_coverage = coverage
+            diagnostic_metric("telegram", "prefetch", "complete", value=seconds)
+            diagnostic_metric("telegram", "prefetch", "pending", value=target)
+        return count >= 3 and seconds >= target
+
     def pump(self):
         queue = self.queue
         if queue.offer and queue.offer.replay_index is not None and not queue.offer.pinned:
@@ -226,6 +270,8 @@ class Prefetch:
             large = next((pair for pair in batch if self.file_key(*pair) == self.cache.large), None)
             if large and self.drop_shown(*large):
                 batch = self.order()
+        if self.buffered(batch):
+            return
         # Give each source's playable head priority over speculative tails.
         heads = list(self.heads(batch))
         head_set = set(heads)
@@ -255,8 +301,11 @@ class Prefetch:
                     if key not in queue.durations:
                         self.cache.discard(key)
                     validate = self.validate_video(queue, peer, item, key)
-                self.cache.start(key, item, self.download(queue, peer, item), preserve=protected,
-                                 allow_large=allow_large, validate=validate)
+                with background_rpc():
+                    started = self.cache.start(key, item, self.download(queue, peer, item), preserve=protected,
+                                               allow_large=allow_large, validate=validate)
+                if started:
+                    diagnostic_metric("telegram", "cache", "miss")
             except NoDiskSpace:
                 self.disk_full(key)
                 if (peer, item) in head_set:
@@ -264,8 +313,11 @@ class Prefetch:
 
     def download(self, queue, peer, item):
         async def run(stream):
+            start = monotonic()
             try:
                 await self.telegram.download(peer, item.id, stream, expected_account=queue.account, expected_item=item)
+                if self.queue is queue:
+                    self.transfer_seconds = .75 * self.transfer_seconds + .25 * (monotonic() - start)
             except TelegramError as exc:
                 if isinstance(exc, SourceUnavailable):
                     raise
@@ -330,7 +382,8 @@ class Prefetch:
                         self.planner.result()
                         self.planner = None
                     if not self.planner:
-                        self.planner = asyncio.create_task(self.fill(self.queue))
+                        with background_rpc():
+                            self.planner = asyncio.create_task(self.fill(self.queue))
                     try:
                         self.pump()
                     except sqlite3.OperationalError:
@@ -354,7 +407,7 @@ class Prefetch:
         while self.queue is queue and (self.identity or monotonic() < self.ready_at):
             try:
                 await self.recheck_deferred(queue)
-                found = await queue.populate(PLAN_SIZE)
+                found = False if self.buffered(self.order()) else await queue.populate(PLAN_SIZE)
                 if not found and queue.positions() >= PLAN_SIZE:
                     found = await self.probe_alternative(queue)
             except sqlite3.OperationalError:
@@ -387,8 +440,7 @@ class Prefetch:
                 continue  # The browser path will verify it before the visible frame.
             self.recheck_at[key] = monotonic() + 15
             try:
-                latest = (await self.telegram.attachment(peer, item.id, expected_account=queue.account)
-                          if await queue.unread(peer, item) else None)
+                _, latest = await queue.check_attachment(peer, item)
             except TelegramError as exc:
                 if exc.retry_after:
                     self.recheck_at[key] = monotonic() + exc.retry_after
@@ -455,16 +507,16 @@ class Prefetch:
     def status(self, *, launch=False):
         batch = self.order()
         ready = sum(bool(self.ready(self.file_key(peer, item), item)) for peer, item in batch)
-        status = dict(ready=ready, planned=self.queue.positions(), message=self.message())
+        status = dict(ready=ready, planned=self.queue.positions(), message=self.message(include_warning=launch))
         if launch:
             status['playable'] = bool(ready and self.first_candidate(batch))
         return status
 
-    def message(self):
+    def message(self, *, include_warning=False):
         for peer, item in self.heads(self.order()):
             if waiting := self.waiting(self.file_key(peer, item)):
                 return waiting.message
-        return self.queue.warning or self.queue.plan_error
+        return (self.queue.warning if include_warning else None) or self.queue.plan_error
 
     async def duration(self, offer, path):
         if offer.duration is not None:

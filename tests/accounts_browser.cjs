@@ -182,10 +182,23 @@ async function run() {
       }
       if (pass === 2) {
         // A lost browser connection revokes permission to move, even if Handy Cloud stayed online.
+        let releaseFrames = false;
+        await owner.routeWebSocket('**/api/live/ws', socket => {
+          const server = socket.connectToServer();
+          server.onMessage(message => {
+            if (!releaseFrames && JSON.parse(message).handy_resume_ready) return;
+            socket.send(message);
+          });
+        });
         await owner.reload();
         await button(owner,'Вернуть управление').click();
         await button(owner,'Handy').click();
+        const reconnected = owner.waitForResponse(response => response.url()===url+'/api/handy/cloud/reconnect');
         await button(owner,'Переподключить Handy').click();
+        assert.equal((await reconnected).status(), 200);
+        await delay(220);
+        assert.equal(await owner.getByText('Handy подключён. Нажмите «Продолжить».',{exact:true}).isVisible(), false);
+        releaseFrames = true;
         await owner.getByText('Handy подключён. Нажмите «Продолжить».',{exact:true}).waitFor();
         const resumed = owner.waitForResponse(response => response.url()===url+'/api/live' &&
           response.request().method()==='POST' && response.request().postDataJSON().action==='resume');

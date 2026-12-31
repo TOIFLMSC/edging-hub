@@ -3,9 +3,9 @@ from base64 import urlsafe_b64encode
 import json
 import re
 from hashlib import blake2b
-from math import ceil, isfinite
+from math import isfinite
 import sqlite3
-from contextlib import contextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -17,6 +17,8 @@ from telethon import TelegramClient, errors, events, functions, types, utils
 from .dialog_catalog import DialogCatalog
 from .dialogs import DialogDirectory, can_publish
 from .telegram_errors import SourceUnavailable, TelegramError
+from .telegram_metrics import diagnostic_metric
+from .telegram_rpc import TelegramReads
 
 
 DELIVERY = {
@@ -83,11 +85,11 @@ def photo_size(photo):
     return max(choices, default=(0, None))
 
 
-def metadata(message, forum=False):
+def metadata(message, forum=False, *, include_outgoing=False):
     """Only inspect direct attachments. Link previews may also contain a photo."""
     media = message.media
     kind, mime, duration, size, identity = "", "", 0., 0, None
-    if not message.out and not getattr(media, "ttl_seconds", None):
+    if (include_outgoing or not message.out) and not getattr(media, "ttl_seconds", None):
         if isinstance(media, types.MessageMediaPhoto) and isinstance(media.photo, types.Photo):
             identity = media.photo.id
             size, thumb = photo_size(media.photo)
@@ -139,13 +141,14 @@ def message_link(target, username, item):
     return f"https://t.me/{channel}/{item.id}{query}"
 
 
-async def dialog_info(client, peer):
+async def dialog_info(client, peer, *, guard, require_broadcast=False):
     try:
         target = await client.get_input_entity(int(peer))
     except ValueError:
         raise SourceUnavailable(404) from None
     if target is None or isinstance(target, types.InputPeerEmpty):
         raise SourceUnavailable(404)
+    guard()
     result = await client(functions.messages.GetPeerDialogsRequest([types.InputDialogPeer(target)]))
     entity = next((e for e in [*result.users, *result.chats] if utils.get_peer_id(e) == int(peer)), None)
     dialog = next((d for d in result.dialogs if utils.get_peer_id(d.peer) == int(peer)), None)
@@ -155,6 +158,9 @@ async def dialog_info(client, peer):
         raise SourceUnavailable(404)
     if getattr(entity, "monoforum", False):
         raise TelegramError("Личные сообщения канала пока не поддерживаются.", 409)
+    if require_broadcast and not (isinstance(target, types.InputPeerChannel)
+                                  and isinstance(entity, types.Channel) and entity.broadcast and not entity.left):
+        raise SourceUnavailable()
     forum = bool(getattr(entity, "forum", False) or getattr(entity, "bot_forum_view", False))
     return target, dialog, forum, getattr(entity, 'username', None)
 
@@ -167,16 +173,19 @@ async def topic_boundary(client, target, topic):
     raise TelegramError("Граница прочтения темы недоступна.", 404)
 
 
-async def forum_scan_start(client, target, latest):
+async def forum_scan_start(fetch_page, target, latest, boundaries=None):
     earliest = latest
     seen = set()
     offset_date, offset_id, offset_topic = None, 0, 0
     while True:
-        page = await client(functions.messages.GetForumTopicsRequest(target, offset_date, offset_id, offset_topic, 100))
+        page = await fetch_page(functions.messages.GetForumTopicsRequest(
+            target, offset_date, offset_id, offset_topic, 100))
         previous_count = len(seen)
         for topic in page.topics:
             if isinstance(topic, types.ForumTopic) and not topic.short:
                 seen.add(topic.id)
+                if boundaries is not None:
+                    boundaries[topic.id] = topic.read_inbox_max_id
                 if topic.unread_count:
                     earliest = min(earliest, max(topic.id - 1, topic.read_inbox_max_id))
             else:
@@ -201,6 +210,93 @@ async def forum_scan_start(client, target, latest):
             return 0
 
 
+class SourceScan:
+    """Use one verified dialog for a single planning pass, including its topics."""
+
+    def __init__(self, telegram, reads, peer, info, include_outgoing):
+        self.telegram, self.reads, self.peer = telegram, reads, peer
+        self.include_outgoing = include_outgoing
+        self.target, self.dialog, self.forum, self.username = info
+        self.topics = {}
+
+    async def boundary(self, item=None):
+        if item is not None and self.forum != (item.topic is not None):
+            raise TelegramError("Режим тем источника изменился. Обновите очередь.", 409)
+        if not self.forum:
+            return self.dialog.read_inbox_max_id
+        if item is None:
+            async def fetch_page(request):
+                return await self.telegram._read(self.reads, "GetForumTopics", lambda: self.reads.client(request))
+
+            return await forum_scan_start(fetch_page, self.target, self.dialog.top_message, self.topics)
+        if item.topic not in self.topics:
+            self.topics[item.topic] = await self.telegram._read(
+                self.reads, "GetForumTopicsByID",
+                lambda: topic_boundary(self.reads.client, self.target, item.topic), key=(self.peer, item.topic))
+        return self.topics[item.topic]
+
+    async def _page(self, after, include_outgoing):
+        rows = []
+        history = self.reads.client.iter_messages(self.target, min_id=after, reverse=True, limit=100)
+        async for message in history:
+            item = metadata(message, self.forum, include_outgoing=include_outgoing)
+            rows.append(replace(item, link=message_link(self.target, self.username, item)))
+            if len(rows) == 100:
+                break
+        return rows
+
+    async def messages(self, after, *, include_outgoing=False, can_reuse=None):
+        # Only a planning hint. Every candidate is validated afresh before display.
+        history = self.reads.history
+        # A topic can become unread independently of the dialog's read position.
+        cacheable = not include_outgoing and not self.forum
+        signature = (self.dialog.top_message, self.dialog.read_inbox_max_id, self.forum, self.username)
+        while True:
+            self.telegram._ensure_current(self.reads)
+            cached = history.get(self.peer)
+            reuse = (cacheable and cached is not None and cached[0] > monotonic() and cached[1] == signature
+                     and cached[2] <= after < cached[3][-1].id)
+            if reuse:
+                page = cached[3]
+                history.move_to_end(self.peer)
+                diagnostic_metric("telegram", "GetHistory", "cache_hit")
+            else:
+                page = await self.telegram._read(
+                    self.reads, "GetHistory", lambda: self._page(after, include_outgoing),
+                    key=(self.peer, after, signature, include_outgoing))
+                if not page or page[-1].id <= after:
+                    return
+                if cacheable:
+                    history[self.peer] = (monotonic() + 3, signature, after, page)
+                    history.move_to_end(self.peer)
+                    if len(history) > 32:
+                        history.popitem(last=False)
+            for item in page:
+                if item.id <= after:
+                    continue
+                self.telegram._ensure_current(self.reads)
+                # An edit may have made a rejected item eligible. Invalidate the
+                # page and retry from the last ID yielded, before passing the gap.
+                if reuse and can_reuse is not None and not can_reuse(item):
+                    if history.get(self.peer) is cached:
+                        history.pop(self.peer)
+                    break
+                after = item.id
+                yield item
+            if after >= self.dialog.top_message and after == page[-1].id:
+                return
+
+
+class _Cooldown(TelegramError):
+    """A local rejection while an earlier Telegram FloodWait is still active."""
+
+
+def _wait_seconds(deadline, now):
+    # Compare in the deadline's clock domain. ceil((now + 90) - now) can be 91.
+    whole = max(0, int(deadline - now))
+    return whole + int(now + whole < deadline)
+
+
 class Telegram:
     CATALOG_TTL = 300
 
@@ -215,6 +311,7 @@ class Telegram:
         self._phone = self._code_hash = None
         self._lock = asyncio.Lock()
         self._retry_at = 0.
+        self._reads = None
         self._delivery = self._next_delivery = None
         self._resend_at = 0.
         self._qr_image = None
@@ -227,16 +324,21 @@ class Telegram:
         self._catalog = DialogCatalog.read(self._catalog_path)
         self._catalog_task = None
 
+    def _check_cooldown(self):
+        remaining = _wait_seconds(self._retry_at, monotonic())
+        if remaining > 0:
+            raise _Cooldown(f"Telegram просит подождать {remaining} с.", 429, remaining)
+
     @contextmanager
     def _rpc(self, client=None):
-        if self._retry_at > monotonic():
-            raise self._flood(max(1, int(self._retry_at - monotonic() + 1)))
+        self._check_cooldown()
         try:
             yield
         except errors.FloodError as exc:
             seconds = max(1, getattr(exc, "seconds", 60))
-            self._retry_at = monotonic() + seconds
-            raise self._flood(seconds) from None
+            now = monotonic()
+            self._retry_at = max(self._retry_at, now + seconds)
+            raise self._flood(_wait_seconds(self._retry_at, now)) from None
         except (errors.PhoneCodeInvalidError, errors.PasswordHashInvalidError) as exc:
             label = "код" if isinstance(exc, errors.PhoneCodeInvalidError) else "пароль"
             raise TelegramError(f"Неверный {label}. Попробуйте ещё раз.", 400) from None
@@ -270,6 +372,7 @@ class Telegram:
         return TelegramError(f"Telegram просит подождать {seconds} с.", 429, seconds)
 
     def _clear_challenge(self):
+        self._reads = None
         self._directory = None
         if self._state == "qr" and self._client:
             self._client.remove_event_handler(self._qr_accepted)
@@ -286,7 +389,7 @@ class Telegram:
             result["saved_app"] = True
         if self._state == "code":
             result.update(delivery=self._delivery, next_delivery=self._next_delivery,
-                          retry_after=max(0, ceil(max(self._resend_at, self._retry_at) - monotonic())))
+                          retry_after=_wait_seconds(max(self._resend_at, self._retry_at), monotonic()))
             if self._phone and len(self._phone) > 4:
                 result.update(phone_last4=self._phone[-4:], phone_digits=len(self._phone))
         return result
@@ -373,6 +476,67 @@ class Telegram:
             if not self._account or (expected_account is not None and expected_account != self._account):
                 raise TelegramError("Выбранный аккаунт Telegram не подключён.", 409)
             return self._client, self._account
+
+    async def _pinned_reads(self, expected_account):
+        client, account = await self._pinned(expected_account)
+        reads = self._reads
+        if reads is None or reads.client is not client or reads.account != account:
+            reads = self._reads = TelegramReads(client, account)
+        return reads
+
+    def _ensure_current(self, reads):
+        if (self._reads is not reads or self._client is not reads.client or self._account != reads.account
+                or not self._checked):
+            raise TelegramError("Аккаунт Telegram изменился.", 409)
+
+    def _guard(self, reads):
+        self._ensure_current(reads)
+        self._check_cooldown()
+
+    async def _read(self, reads, operation, call, *, key=None, message_id=None):
+        def check():
+            try:
+                self._guard(reads)
+            except _Cooldown:
+                diagnostic_metric("telegram", operation, "cooldown")
+                raise
+
+        async def execute(*args):
+            check()
+            start = monotonic()
+            outcome = "error"
+            try:
+                with self._source_rpc(reads.client):
+                    result = await call(*args)
+                    self._ensure_current(reads)
+                    outcome = "ok"
+                    return result
+            except _Cooldown:
+                outcome = "cooldown"
+                raise
+            except TelegramError as exc:
+                if exc.status == 429:
+                    outcome = "flood"
+                raise
+            finally:
+                diagnostic_metric("telegram", operation, outcome, (monotonic() - start) * 1000)
+
+        check()
+        result = await reads.run(operation, execute, key=key, message_id=message_id)
+        self._ensure_current(reads)
+        return result
+
+    async def _scan(self, peer, expected_account, *, include_outgoing=False):
+        reads = await self._pinned_reads(expected_account)
+        info = await self._read(
+            reads, "GetPeerDialogs",
+            lambda: dialog_info(reads.client, peer, guard=lambda: self._guard(reads), require_broadcast=include_outgoing),
+            key=(peer, include_outgoing))
+        return SourceScan(self, reads, peer, info, include_outgoing)
+
+    @asynccontextmanager
+    async def scan(self, peer, *, expected_account):
+        yield await self._scan(peer, expected_account)
 
     async def _login_client(self, api_id, api_hash, updates=False):
         if self._client:
@@ -623,7 +787,7 @@ class Telegram:
         data = directory.catalog()
         if data is None:
             raise TelegramError('Не удалось обновить папки Telegram.', 503,
-                                max(0, ceil(self._retry_at - monotonic())))
+                                _wait_seconds(self._retry_at, monotonic()))
         if self._client is not client or self._account != account:
             raise TelegramError('Аккаунт Telegram изменился.', 409)
         self._publish_catalog(account, client, directory, data)
@@ -638,43 +802,51 @@ class Telegram:
         return sources
 
     async def avatar(self, peer, *, expected_account):
-        client, account = await self._pinned(expected_account)
+        reads = await self._pinned_reads(expected_account)
+        client, account = reads.client, reads.account
         directory = self._catalog_directory or self._directory
         if directory and directory.client is client and directory.account == account and peer in directory.entities:
             data = await directory.avatar(peer, self._source_rpc)
         else:
             # Older clients may have kept an avatar URL across a directory refresh or restart.
             with self._source_rpc(client):
-                target, _, _, _ = await dialog_info(client, peer)
+                target, _, _, _ = await dialog_info(client, peer, guard=lambda: self._guard(reads))
+                self._guard(reads)
                 data = await client.download_profile_photo(target, file=bytes, download_big=True)
         return data if self._client is client and self._account == account else None
 
     async def boundary(self, peer, *, expected_account, item=None):
-        client, _ = await self._pinned(expected_account)
-        with self._source_rpc(client):
-            target, dialog, forum, _ = await dialog_info(client, peer)
-            if item is not None and forum != (item.topic is not None):
-                raise TelegramError("Режим тем источника изменился. Обновите очередь.", 409)
-            if not forum:
-                return dialog.read_inbox_max_id
-            if item is None:
-                return await forum_scan_start(client, target, dialog.top_message)
-            return await topic_boundary(client, target, item.topic)
+        scan = await self._scan(peer, expected_account)
+        return await scan.boundary(item)
 
-    async def messages(self, peer, after, *, expected_account):
-        client, _ = await self._pinned(expected_account)
-        with self._source_rpc(client):
-            target, _, forum, username = await dialog_info(client, peer)
-            async for message in client.iter_messages(target, min_id=after, reverse=True):
-                item = metadata(message, forum)
-                yield replace(item, link=message_link(target, username, item))
+    async def messages(self, peer, after, *, expected_account, include_outgoing=False):
+        scan = await self._scan(peer, expected_account, include_outgoing=include_outgoing)
+        if include_outgoing:
+            async for item in scan.messages(after, include_outgoing=True):
+                yield item
+            return
+        iterator = aiter(scan.reads.client.iter_messages(scan.target, min_id=after, reverse=True))
+        index = 0
+        while True:
+            self._ensure_current(scan.reads)
+            if index % 100 == 0:
+                message = await self._read(scan.reads, "GetHistory", lambda: anext(iterator, None))
+            else:
+                with self._source_rpc(scan.reads.client):
+                    message = await anext(iterator, None)
+            if message is None:
+                return
+            index += 1
+            item = metadata(message, scan.forum, include_outgoing=include_outgoing)
+            yield replace(item, link=message_link(scan.target, scan.username, item))
 
-    async def download(self, peer, message_id, path, *, expected_account, expected_item: Media | None = None):
-        client, _ = await self._pinned(expected_account)
+    async def download(self, peer, message_id, path, *, expected_account, expected_item: Media | None = None,
+                       include_outgoing=False):
+        scan = await self._scan(peer, expected_account, include_outgoing=include_outgoing)
+        client = scan.reads.client
+        message = await self._message(scan, message_id)
         with self._source_rpc(client):
-            target, _, forum, _ = await dialog_info(client, peer)
-            message = await client.get_messages(target, ids=message_id)
-            item = metadata(message, forum) if message else None
+            item = metadata(message, scan.forum, include_outgoing=include_outgoing) if message else None
             if not item or not item.kind:
                 raise TelegramError("Вложение больше недоступно.", 404)
             if expected_item is not None and expected_item != item:
@@ -688,20 +860,48 @@ class Telegram:
                 if isinstance(message.media, types.MessageMediaPhoto):
                     # Telethon otherwise prefers an animated photo's video size over its JPEG.
                     options["thumb"] = photo_size(message.media.photo)[1]
-                result = await client.download_media(message, file=destination, **options)
+                start = monotonic()
+                outcome = "error"
+                try:
+                    result = await client.download_media(message, file=destination, **options)
+                    self._ensure_current(scan.reads)
+                    outcome = "ok"
+                except errors.FloodError:
+                    outcome = "flood"
+                    raise
+                finally:
+                    diagnostic_metric("telegram", "DownloadMedia", outcome, (monotonic() - start) * 1000)
                 if result is None or destination.tell() == 0:
                     raise TelegramError("Telegram не передал вложение.", 404)
                 if item.size and destination.tell() != item.size:
                     raise TelegramError("Telegram передал вложение не полностью.")
 
-    async def attachment(self, peer, message_id, *, expected_account):
-        client, _ = await self._pinned(expected_account)
-        with self._source_rpc(client):
-            target, _, forum, username = await dialog_info(client, peer)
-            message = await client.get_messages(target, ids=message_id)
-            if message:
-                item = metadata(message, forum)
-                return replace(item, link=message_link(target, username, item))
+    async def _message(self, scan, message_id):
+        async def fetch(ids):
+            if len(ids) == 1:
+                message = await scan.reads.client.get_messages(scan.target, ids=ids[0])
+                return {message.id: message} if message else {}
+            messages = await scan.reads.client.get_messages(scan.target, ids=ids)
+            return {message.id: message for message in messages if message}
+
+        return await self._read(scan.reads, "GetMessages", fetch, key=(scan.peer, scan.include_outgoing),
+                                message_id=message_id)
+
+    async def _attachment(self, scan, message_id, *, include_outgoing=False):
+        message = await self._message(scan, message_id)
+        if message:
+            item = metadata(message, scan.forum, include_outgoing=include_outgoing)
+            return replace(item, link=message_link(scan.target, scan.username, item))
+
+    async def attachment(self, peer, message_id, *, expected_account, include_outgoing=False):
+        scan = await self._scan(peer, expected_account, include_outgoing=include_outgoing)
+        return await self._attachment(scan, message_id, include_outgoing=include_outgoing)
+
+    async def check_attachment(self, peer, item, *, expected_account, replay=False):
+        scan = await self._scan(peer, expected_account)
+        if not replay and item.id <= await scan.boundary(item):
+            return False, None
+        return True, await self._attachment(scan, item.id)
 
     async def _publish_channel(self, client, peer):
         try:
@@ -721,24 +921,27 @@ class Telegram:
         return channel.title
 
     async def repost(self, peer, item: Media, destination, token, *, expected_account, authorize):
-        client, account = await self._pinned(expected_account)
+        reads = await self._pinned_reads(expected_account)
+        client = reads.client
         with self._rpc(client):
             channel = await self._publish_channel(client, destination)
+            self._guard(reads)
             with self._source_rpc(client):
-                source, _, forum, _ = await dialog_info(client, peer)
+                source, _, forum, _ = await dialog_info(client, peer, guard=lambda: self._guard(reads))
+            self._guard(reads)
             # Keep the Telegram random ID stable across retries after a lost response.
             digest = blake2b(f'{token}:{destination}'.encode(), digest_size=8).digest()
             request = functions.messages.ForwardMessagesRequest(
                 from_peer=source, id=[item.id], to_peer=utils.get_input_peer(channel),
                 drop_author=True, drop_media_captions=True, random_id=[int.from_bytes(digest, 'little', signed=True)])
             def authorize_send():
-                if (client, account) != (self._client, self._account):
-                    raise TelegramError('Аккаунт Telegram сменился', 409)
+                self._guard(reads)
                 authorize()
 
             async def validate_send():
                 authorize_send()
                 original = await client.get_messages(source, ids=item.id)
+                self._guard(reads)
                 if not original or metadata(original, forum) != item:
                     raise TelegramError('Вложение удалено или изменилось в Telegram', 409)
                 if original.noforwards:
@@ -757,17 +960,17 @@ class Telegram:
                 raise TelegramError('Telegram запретил публикацию этого медиа в выбранный канал', 403) from None
 
     async def mark_read(self, peer, message_id, *, expected_account, topic=None):
-        client, _ = await self._pinned(expected_account)
-        with self._source_rpc(client):
-            target, _, forum, _ = await dialog_info(client, peer)
-            if forum != (topic is not None):
-                raise TelegramError("Тема сохранённого прочтения не совпадает с режимом источника.", 409)
-            if forum:
-                sent = await client(functions.messages.ReadDiscussionRequest(target, topic, message_id))
-            else:
-                sent = await client.send_read_acknowledge(target, max_id=message_id)
-            if not sent:
-                raise TelegramError("Telegram не подтвердил прочтение.")
+        scan = await self._scan(peer, expected_account)
+        if scan.forum != (topic is not None):
+            raise TelegramError("Тема сохранённого прочтения не совпадает с режимом источника.", 409)
+
+        async def send():
+            if scan.forum:
+                return await scan.reads.client(functions.messages.ReadDiscussionRequest(scan.target, topic, message_id))
+            return await scan.reads.client.send_read_acknowledge(scan.target, max_id=message_id)
+
+        if not await self._read(scan.reads, "mark_read", send):
+            raise TelegramError("Telegram не подтвердил прочтение.")
 
     async def close(self):
         if self._catalog_task:

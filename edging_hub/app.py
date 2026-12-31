@@ -1,10 +1,11 @@
 from pathlib import Path
 import asyncio
+import logging
 import os
 import sqlite3
 from collections import OrderedDict
 from contextlib import asynccontextmanager, suppress
-from time import perf_counter
+from time import perf_counter, perf_counter_ns
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -15,8 +16,14 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.routing import Route
 
 from .account_handy import ConnectionKey, DeviceEdit
+from .browser_run import browser_router
 from .cache import MIB, MediaCache
+from .civet.browser import BrowserTransport
+from .civet.capture import CivetCapture
+from .civet_routes import civet_router
 from .deployment import game_start
+from .diagnostic_lab import can_diagnose, diagnostic_router
+from .diagnostic_lab_media import LabMedia, bind_profiles
 from .duration import estimate_duration
 from .handy import StrokeEdit
 from .handy_cloud import CloudCredentials, HandyCloudError, MAX_POSITION
@@ -46,6 +53,11 @@ class AudioLevelRequest(BaseModel):
     value: Annotated[int, Field(strict=True, ge=0, le=100)]
 
 
+class CivetDeviceEdit(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    enabled: bool
+
+
 class HandyReconnectRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
     device: str | None = Field(default=None, min_length=1, max_length=32)
@@ -56,11 +68,12 @@ class HandyReconnectRequest(BaseModel):
 
 
 def create_app(path: Path, *, telegram=None, handy_output=None, handy_cloud=None,
-               deployment_root=None, handy_keys=None, public_origin=None) -> FastAPI:
+               deployment_root=None, handy_keys=None, public_origin=None, civet_transport=None) -> FastAPI:
     public_origin = public_https_origin(public_origin)
     revision = os.getenv('PULL_CD_REVISION')
     store = Store(path, create=revision is None)
-    live = LiveGame(store, handy_output=handy_output, handy_cloud=handy_cloud)
+    civet = CivetCapture(path.with_name(path.stem + ".civet.sqlite3"), civet_transport) if civet_transport else None
+    live = LiveGame(store, handy_output=handy_output, handy_cloud=handy_cloud, civet=civet)
     telegram = telegram if telegram is not None else Telegram(path.parent)
     delivery = ReadDelivery(store, telegram)
     cache_budget = store.settings().media_cache_mib * MIB
@@ -68,6 +81,9 @@ def create_app(path: Path, *, telegram=None, handy_output=None, handy_cloud=None
     buffer = Prefetch(telegram, store, cache)
     buffer.reconcile()
     connecting_handy = asyncio.Lock()
+    root = deployment_root or path.parent
+    bind_profiles(live, handy_keys, connecting_handy)
+    lab_media = LabMedia(live, telegram, handy_keys, public_origin, root)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -75,9 +91,32 @@ def create_app(path: Path, *, telegram=None, handy_output=None, handy_cloud=None
             telegram.catalog()  # Resume refreshes for an already cached account.
 
         async def drive():
+            previous = perf_counter()
             while True:
+                started = perf_counter()
+                if civet is not None:
+                    civet.stream.poll()
                 live.tick()
+                if lab_media.player:
+                    await lab_media.cleanup()
+                if handy_cloud is not None and live.handy_selected:
+                    elapsed = perf_counter() - started
+                    if started - previous >= .15 or elapsed >= .15:
+                        logging.getLogger(__name__).warning(
+                            'Handy slow game clock interval_ms=%.0f tick_ms=%.0f',
+                            (started - previous) * 1000, elapsed * 1000)
+                previous = started
                 await asyncio.sleep(.025)
+        civet_stop = asyncio.Event()
+        if civet is not None:
+            await civet.log.open()
+            await civet.calibration.open()
+        civet_writer = asyncio.create_task(civet.log.run(civet_stop)) if civet is not None else None
+        async def civet_reports():
+            while not civet_stop.is_set():
+                await civet.calibration.process()
+                await asyncio.sleep(.3)
+        reports = asyncio.create_task(civet_reports()) if civet is not None else None
         driver = asyncio.create_task(drive())
         reads = asyncio.create_task(delivery.run())
         downloads = asyncio.create_task(buffer.run(live))
@@ -94,21 +133,46 @@ def create_app(path: Path, *, telegram=None, handy_output=None, handy_cloud=None
             try:
                 await asyncio.gather(driver, reads, downloads, *([motor] if motor else []), return_exceptions=True)
             finally:
-                await telegram.close()
+                try:
+                    if civet is not None:
+                        await civet.stream.close()
+                        if civet.log.active is not None:
+                            civet.log.finish(civet.log.active.game_id, perf_counter_ns(), "interrupted")
+                        civet_stop.set()
+                        await civet_writer
+                        await reports
+                        await civet.log.flush()
+                finally:
+                    await lab_media.cleanup(force=True)
+                    await telegram.close()
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.live = live
-    app.add_middleware(WebOrigin, public_origin=public_origin)
+    app.include_router(diagnostic_router(live, handy_keys, connecting_handy, public_origin, root))
+    app.include_router(browser_router(live,handy_keys,connecting_handy,root,
+                                      revision is not None,public_origin))
     app.include_router(telegram_router(telegram))
     app.include_router(player_media_router(live, telegram, delivery, buffer))
+    if civet is not None:
+        app.include_router(civet_router(civet, live, store))
+    if isinstance(civet_transport, BrowserTransport):
+        @app.websocket("/api/civet/ws")
+        async def civet_bluetooth(ws: WebSocket):
+            await civet_transport.serve(ws, civet, live)
 
     @app.exception_handler(TelegramError)
     async def telegram_error(request, exc):
         headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else {}
         return JSONResponse({"detail": str(exc)}, status_code=exc.status, headers=headers)
 
+    app.add_middleware(lab_media.middleware, handler=telegram_error)
+    app.add_middleware(WebOrigin, public_origin=public_origin)
+
     @app.middleware("http")
     async def local_commands(request: Request, call_next):
+        if live.browser_run and request.method not in {"GET", "HEAD"} and (
+                request.url.path.startswith(("/api/handy", "/api/devices", "/api/civet/"))):
+            return JSONResponse({"detail":"Управление доступно в локальной игре"}, status_code=409)
         if request.method not in {"GET", "HEAD"}:
             origin = request.headers.get("origin")
             if origin and origin != WebOrigin.origin(request.scope, public_origin):
@@ -122,8 +186,12 @@ def create_app(path: Path, *, telegram=None, handy_output=None, handy_cloud=None
         return {"service": "edging_hub", "stage": 4, "status": "ok", "revision": revision, "account_mode": "local"}
 
     @app.get("/api/live")
-    async def active_game():
-        return {"preset": live.preset, "id": live.game.id} if live.active() else {"preset": None, "id": None}
+    async def active_game(request: Request):
+        active = live.active() and not getattr(live.browser_run, 'diagnostic', False)
+        result = {"preset": live.preset, "id": live.game.id} if active else {"preset": None, "id": None}
+        if can_diagnose(request, handy_keys, public_origin, root):
+            result["diagnostics"] = True
+        return result
 
     @app.post("/api/live/{game}/finish")
     async def finish_game(game: str):
@@ -135,6 +203,10 @@ def create_app(path: Path, *, telegram=None, handy_output=None, handy_cloud=None
 
     @app.post("/api/live")
     async def game_command(cmd: Command, request: Request):
+        if cmd.action == 'play' and (cmd.preset == 'diagnostic' or getattr(live, 'diagnostic_locked', lambda: False)()):
+            raise HTTPException(409, 'Диагностика требует отдельной вкладки и свободного стенда')
+        if live.browser_available and cmd.action == 'play':
+            raise HTTPException(409, 'Обновите вкладку для локальной игры')
         if (cmd.action in {"play", "claim"} and request.headers.get("origin")
                 and cmd.ui_protocol != GAME_UI_PROTOCOL):
             raise HTTPException(409, "Интерфейс игры устарел. Обновите вкладку (Ctrl+Shift+R) и попробуйте снова.")
@@ -159,7 +231,7 @@ def create_app(path: Path, *, telegram=None, handy_output=None, handy_cloud=None
             await ws.close(code=1008)
             return
         await ws.accept(subprotocol=ws.scope.get("account_protocol"))
-        ticket = live.connect()
+        ticket = live.connect(auth_active)
         receive = asyncio.create_task(ws.receive())
         try:
             await ws.send_json({"ticket":ticket, **live.view(ticket)})
@@ -357,7 +429,24 @@ def create_app(path: Path, *, telegram=None, handy_output=None, handy_cloud=None
                 "limit_bpm": (handy_cloud.hardware_bpm if device.id == handy_cloud.device_id and live.handy_connected()
                               else None),
             } for device in accounts.devices(account_id)],
+                    "civet": store.civet_device() if live.civet_browser else None,
                     "application_configured": handy_keys.status()["application_configured"], "active": live.active()}
+
+        def require_civet_edit():
+            if not live.civet_browser:
+                raise HTTPException(403, "Civet недоступен в этом профиле")
+            if live.active() or live.browser_run is not None:
+                raise HTTPException(409, "Завершите игру перед сменой устройства")
+
+        @app.put("/api/devices/civet")
+        async def save_civet_device(edit: CivetDeviceEdit):
+            require_civet_edit()
+            return store.civet_device(enabled=edit.enabled)
+
+        @app.delete("/api/devices/civet")
+        async def remove_civet_device():
+            require_civet_edit()
+            return store.civet_device(remove=True)
 
         @app.post("/api/devices/handy")
         async def pair_device(request: Request):

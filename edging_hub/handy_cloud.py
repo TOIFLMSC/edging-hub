@@ -3,8 +3,13 @@
 import asyncio
 from bisect import bisect_left, bisect_right
 from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from http.client import HTTPException, HTTPSConnection
+import sys
+if sys.platform != 'emscripten':
+    from http.client import HTTPException, HTTPSConnection
+else:
+    HTTPException, HTTPSConnection = OSError, None
 import json
 import logging
 from math import floor, isfinite
@@ -33,6 +38,7 @@ MAX_SPEED = 250  # Percent per second, covers a full stroke with dwell at 60 BPM
 CLOUD_DEVICE_TIMEOUT = 5.0  # Documented default for device acknowledgements.
 CLOUD_CLOCK_MAX_RTT = .75
 RECOVERY_WINDOW = 20.0
+CLOCK_RESTART_WINDOW = 3.
 RECOVERY_DELAYS = (.0, .75, 1.5)
 REPLACEMENT_LEAD = .12
 START_LEAD = 1.28
@@ -45,10 +51,13 @@ WORKER_FAILED = 'Ошибка контроллера Handy. Перезапуст
 FRAME_EXPIRED = 'Handy потерял актуальную шкалу метронома. Подключите устройство заново'
 MAX_CLOCK_MS = 2**53 - 1
 log = logging.getLogger(__name__)
+profile_source = ContextVar('profile_source', default='setup')
 
 
 class HandyCloudError(Exception):
-    pass
+    def __init__(self, message, *, outcome='rejected'):
+        super().__init__(message)
+        self.outcome = outcome
 
 
 class HandyCloudUnavailable(HandyCloudError):
@@ -57,6 +66,10 @@ class HandyCloudUnavailable(HandyCloudError):
 
 class HandyCloudUnconfirmed(HandyCloudUnavailable):
     pass
+
+
+class HandyCloudTransportError(HandyCloudUnconfirmed):
+    """No HTTP response. Only a safe, repeatable read may be retried."""
 
 
 @dataclass(frozen=True)
@@ -112,11 +125,26 @@ class CloudAPI:
         self.add_connection = None
         self.add_lock = Lock()
         self.last_add_at = 0.
+        self.profile_connection = None
+        self.profile_lock = Lock()
+        self.last_profile_at = 0.
 
     async def request(self, method, path, body=None):
         return await asyncio.to_thread(self._request, method, path, body)
 
     def _request(self, method, path, body):
+        # Reuse TLS, never the measurement. A cancelled to_thread GET can still be
+        # draining its socket. Never queue another check or Stop behind that read.
+        if method == 'GET' and path == '/settings/slider' and self.profile_lock.acquire(blocking=False):
+            try:
+                if self.profile_connection is None:
+                    self.profile_connection = HTTPSConnection('www.handyfeeling.com', timeout=1.)
+                if perf_counter() - self.last_profile_at >= HORIZON:
+                    self.profile_connection.close()
+                return self._exchange(self.profile_connection, method, path, body, keep_alive=True)
+            finally:
+                self.last_profile_at = perf_counter()
+                self.profile_lock.release()
         if method == 'PUT' and path == '/hsp/add':
             # Keep the frequent appends warm without blocking Stop or readback behind this socket.
             with self.add_lock:
@@ -179,24 +207,45 @@ class CloudAPI:
         finally:
             if not reusable:
                 conn.close()
+        return self.decode(path, payload, sent, received)
+
+    @staticmethod
+    def decode(path, payload, sent, received):
         if not isinstance(payload, dict):
-            raise HandyCloudError('Устройство не подтвердило запрос Handy Cloud')
+            raise HandyCloudError('Устройство не подтвердило запрос Handy Cloud', outcome='invalid')
         error = payload.get('error')
         code = state_number(error, 'code') if isinstance(error, dict) else None
         if code == 1002:
-            log.warning('Handy Cloud %s %s: device timeout elapsed_ms=%.0f request_bytes=%d',
-                        method, path, 1000 * (received - started), len(request_body or ''))
-            raise HandyCloudUnconfirmed('Устройство не подтвердило запрос Handy Cloud')
+            log.warning('Handy Cloud %s: device timeout elapsed_ms=%.0f', path, 1000 * (received - sent))
+            raise HandyCloudUnconfirmed('Устройство не подтвердило запрос Handy Cloud', outcome='device_timeout')
         if code == 1001 or payload.get('connected') is False and path != '/connected':
-            raise HandyCloudUnavailable('Handy сейчас не подключён к облаку')
+            raise HandyCloudUnavailable('Handy сейчас не подключён к облаку', outcome='device_offline')
         if error:
             raise HandyCloudError('Устройство не подтвердило запрос Handy Cloud')
         result = payload if path == '/servertime' else payload.get('result')
         if not isinstance(result, dict):
-            raise HandyCloudError('Неожиданный ответ Handy Cloud')
+            raise HandyCloudError('Неожиданный ответ Handy Cloud', outcome='invalid')
         if path == '/servertime':
             return result | {'exchange': (sent, received)}
         return result
+
+
+@dataclass
+class ClockGuard:
+    context: tuple
+    token: str = field(default_factory=lambda: token_urlsafe(12))
+    visible_until: float = 0.
+    last_frame: float | None = None
+    steady_since: float | None = None
+
+    def observe(self, at):
+        if self.last_frame is None or not 0 < at - self.last_frame <= .10:
+            self.steady_since = at
+        self.last_frame = at
+
+    def ready(self, now):
+        return (now < self.visible_until and self.steady_since is not None
+                and now - self.last_frame <= .10 and self.last_frame - self.steady_since >= .15)
 
 
 @dataclass
@@ -206,6 +255,9 @@ class Recovery:
     attempts: int = 0
     can_start: bool = False
     restored: bool = False
+    guard: ClockGuard | None = None
+    started_at: float | None = None
+    stop_checked: bool = False
 
 
 @dataclass(frozen=True)
@@ -229,6 +281,8 @@ class Stream:
     splice: CycleSplice | None = None
     frame: dict | None = None
     rtt: float = 0.
+    profile_rtt: float = 0.
+    profile_checked_at: float | None = None
     initial: float | None = None
     start_at: float | None = None
     move_from: float | None = None
@@ -420,7 +474,31 @@ class CloudHandy:
         self.lease_until = self.next_write = 0.
         self.verify_at = None
         self.append_readback = None
+        self.profile_read = None
+        self.lock_hardware = False
+        self.check_clock_context = None
+        self.diagnostic = None
         self.closed = asyncio.Event()
+
+    def report(self, operation, outcome, started=None, value=0):
+        if self.diagnostic is not None:
+            elapsed = 0 if started is None else round((self.clock() - started) * 1000)
+            self.diagnostic(operation, outcome, max(0, elapsed), value)
+
+    def buffer_left(self):
+        if not getattr(self.stream, 'points', None):
+            return 0.
+        return max(0., self.stream.points[-1][0] - self.clock())
+
+    def hardware_profile(self):
+        if self.device_version and self.device_version[1] in HANDY_PRO_MODELS:
+            if self.pro_slider is None or type(self.pro_slider[0]) is not bool:
+                return None
+        native = self.native_stroke
+        if native is None:
+            return None
+        return dict(bounds=[native.lower, native.upper, native.length_mm, native.origin_mm],
+                    drive=list(self.pro_slider) if self.pro_slider is not None else None)
 
     @property
     def available(self):
@@ -435,6 +513,26 @@ class CloudHandy:
     @property
     def recovering(self):
         return self.recovery is not None and not self.recovery.restored
+
+    @property
+    def clock_guard(self):
+        return self.recovery.guard if self.recovering else None
+
+    @property
+    def clock_challenge(self):
+        return self.clock_guard.token if self.clock_guard else None
+
+    def clock_ack(self, token, *, visible):
+        guard = self.clock_guard
+        if guard and guard.token == token:
+            if visible:
+                guard.visible_until = self.clock() + .75
+            else:
+                self.cancel_clock_restart()
+
+    def cancel_clock_restart(self):
+        if self.clock_guard:
+            self._record_fault(FRAME_EXPIRED)
 
     @property
     def can_reconnect(self):
@@ -488,8 +586,12 @@ class CloudHandy:
         raise HandyCloudError('Остановите Handy и повторите подключение')
 
     @staticmethod
-    async def read_pro_slider(client):
-        settings = await client.request('GET', '/settings/slider')
+    async def read_pro_slider(client, source='setup'):
+        token = profile_source.set(source)
+        try:
+            settings = await client.request('GET', '/settings/slider')
+        finally:
+            profile_source.reset(token)
         values = tuple(settings.get(name) for name in ('x_max_speed', 'x_limit_start', 'x_limit_stop'))
         if any(type(value) not in (int, float) or not isfinite(value) for value in values):
             return None
@@ -573,6 +675,10 @@ class CloudHandy:
     def _stop_pending(self):
         return self.stopping or self.verifying or self.stream is not None or self.verify_at is not None
 
+    @property
+    def stop_confirmed(self):
+        return not self.unconfirmed and not self._stop_pending()
+
     async def wait_for_stop(self):
         # The worker may still need to fence an HSP command whose reply was lost.
         try:
@@ -633,11 +739,17 @@ class CloudHandy:
                 and valid_clock_ms(synced.get('clock_offset'), minimum=-MAX_CLOCK_MS)):
             raise HandyCloudError('Handy Cloud не подтвердил синхронизацию часов')
 
+    def _expire_control(self):
+        if self.clock_guard or self._clock_gap():
+            self._record_fault(FRAME_EXPIRED)
+        else:
+            self.arm(False)
+
     def heartbeat(self, browser_delay_ms=DEFAULT_BROWSER_DELAY_MS):
         if self.armed:
             now = self.clock()
             if now >= self.lease_until:
-                self.arm(False)
+                self._expire_control()
             else:
                 self.heartbeat_received = True
                 self.lease_until = now + LEASE
@@ -645,8 +757,13 @@ class CloudHandy:
 
     def arm(self, enabled, *, auto_reconnect=False):
         self.stop()
+        # During repair there may be no active frame for stop() to invalidate.
+        if self.profile_read is not None:
+            self.profile_read.cancel()
         self.armed = enabled and self.available
         self.auto_reconnect = self.armed and auto_reconnect
+        if self.recovering:
+            self.report('recovery', 'cancelled', self.recovery.started_at, self.recovery.attempts)
         self.recovery = None
         self.heartbeat_received = False
         if self.armed:
@@ -658,6 +775,8 @@ class CloudHandy:
             self.frame = None
             if self.append_readback is not None:
                 self.append_readback.cancel()
+            if self.profile_read is not None:
+                self.profile_read.cancel()
             if self.stream is not None:
                 self.message = 'Останавливаем Handy…'
 
@@ -671,6 +790,8 @@ class CloudHandy:
             self.stop()
 
     def set_stroke(self, stroke):
+        if stroke != self.stroke and (self.clock_guard or self._clock_gap()):
+            self._record_fault(FRAME_EXPIRED)
         if stroke != self.stroke and self.prepared_start is not None and self.clock() < self.stream.start_at:
             if self.stream.tail < 0:
                 travel = abs(self.stream.initial - stroke.lower) / MAX_SPEED
@@ -683,16 +804,20 @@ class CloudHandy:
         if self.native_stroke is not None:
             self.native_stroke.validate(stroke)
 
-    async def check_active_stroke(self):
+    async def check_active_stroke(self, *, periodic=False):
         stream = self.stream
         if stream is None or not stream.points or not self.valid(stream.generation):
             return
         pro_settings = self.pro_slider
         try:
             observed = await self._read_native_stroke(self.client)
+            # The writer owns an in-flight read and validates its result before
+            # sending anything. Keep the independent hardware stroke check above.
+            recent_check = periodic and (self.profile_read is not None or (
+                stream.profile_checked_at is not None and self.clock() - stream.profile_checked_at < .80))
             if (observed == self.native_stroke and self.stream is stream and self.valid(stream.generation)
-                    and self.device_version and self.device_version[1] in HANDY_PRO_MODELS):
-                pro_settings = await self.read_pro_slider(self.client)
+                    and self.device_version and self.device_version[1] in HANDY_PRO_MODELS and not recent_check):
+                pro_settings = await self.read_pro_slider(self.client, 'watch')
         except HandyCloudUnavailable as exc:
             if self.stream is stream and self.valid(stream.generation) and self._begin_recovery(exc):
                 return
@@ -736,7 +861,23 @@ class CloudHandy:
             return False
         return self.stopping or self.stream is None or self.stream.generation != self.generation
 
+    def _clock_gap(self):
+        return bool(self.frame and 'context' in self.frame and self.stream
+                    and self.stream.points and self._frame_stale(self.stream.generation))
+
     def sync(self, frame):
+        guard = self.clock_guard
+        if frame['moving'] and self._clock_gap():
+            # The driver can wake before the motor worker. Do not erase evidence
+            # of the gap or convert it to an ordinary buffer underrun.
+            if guard or not self.frame['context'] or self.frame['context'] != frame.get('context'):
+                self._record_fault(FRAME_EXPIRED)
+            return
+        if guard:
+            if not frame['moving'] or frame.get('context') != guard.context or not frame.get('ticks'):
+                self._record_fault(FRAME_EXPIRED)
+                return
+            guard.observe(frame['clock'])
         if self.armed and frame['moving']:
             self.frame = frame
         else:
@@ -751,6 +892,12 @@ class CloudHandy:
         now = self.clock()
         if self.recovering and (not self.recovery.can_start or now >= self.recovery.deadline):
             return False
+        guard = self.clock_guard
+        if guard:
+            if self.check_clock_context and not self.check_clock_context(guard.context):
+                return False
+            if not guard.ready(now):
+                return False
         stop_at = self.frame.get('stop_at')
         return (now < self.lease_until and now - self.frame['clock'] < FRAME_AGE
                 and (stop_at is None or now < stop_at - POINT_INTERVAL))
@@ -761,6 +908,10 @@ class CloudHandy:
 
     def _can_keep_reply(self, stream, confirmed):
         if self._frame_stale(stream.generation):
+            self._log_frame_delay('motion_reply')
+            if confirmed and stream.points:
+                # step() will fence the old stream before considering a restart.
+                return False
             raise HandyCloudError(FRAME_EXPIRED)
         if self.valid(stream.generation):
             return True
@@ -776,6 +927,8 @@ class CloudHandy:
             self.verify_at = self.clock() + CLOUD_DEVICE_TIMEOUT
         if not self.faulted:
             self.fault_reason = message
+        if self.recovering:
+            self.report('recovery', 'failed', self.recovery.started_at, self.recovery.attempts)
         log.warning('Handy остановлен из-за ошибки: %s', message)
         self.arm(False)
         if self.stream is None:
@@ -788,22 +941,29 @@ class CloudHandy:
             await self._stop_remote()
 
     def expire_recovery(self):
-        if self.recovering and self.clock() >= self.recovery.deadline:
+        if self.clock_guard and self.clock() >= min(self.lease_until, self.recovery.deadline):
+            self._record_fault(FRAME_EXPIRED)
+        elif self.recovering and self.clock() >= self.recovery.deadline:
             # The game can revoke motion permission while the network worker is blocked in I/O.
             self._record_fault('Не удалось автоматически переподключить Handy')
 
     def _begin_recovery(self, error):
         now = self.clock()
+        if self.clock_guard:
+            return False  # A second failure cannot extend the short restart window.
         if (not isinstance(error, HandyCloudUnavailable) or not self.auto_reconnect or not self.armed
                 or not self.heartbeat_received or self.frame is None or now >= self.lease_until
                 or self._frame_stale(self.generation)):
             return False
         if self.recovery is None:
-            self.recovery = Recovery(deadline=now + RECOVERY_WINDOW, retry_at=now)
+            self.recovery = Recovery(deadline=now + RECOVERY_WINDOW, retry_at=now, started_at=now)
         elif self.recovery.attempts >= len(RECOVERY_DELAYS) or now >= self.recovery.deadline:
             return False
         self.recovery.can_start = False
         self.recovery.restored = False
+        self.recovery.stop_checked = False
+        self.report('recovery_reason', error.outcome, value=round(self.buffer_left() * 1000))
+        self.report('recovery', 'started', self.recovery.started_at, self.recovery.attempts)
         self.stop()
         log.warning('Handy recovering after transient error: %s', error)
         return True
@@ -823,8 +983,15 @@ class CloudHandy:
                 or self.verify_at is not None and self.clock() < self.verify_at):
             return False
         recovery.attempts += 1
+        self.report('recovery', 'attempt', recovery.started_at, recovery.attempts)
         try:
-            if not await self._recheck_stop() or not self._can_repair(recovery):
+            if recovery.guard:
+                if not self.stop_confirmed:
+                    raise HandyCloudError(FRAME_EXPIRED)
+            elif not recovery.stop_checked and not await self._recheck_stop():
+                return False
+            recovery.stop_checked = False
+            if not self._can_repair(recovery):
                 return False
             if not (await self.client.request('GET', '/connected')).get('connected'):
                 raise HandyCloudUnavailable('Handy сейчас не подключён к облаку')
@@ -841,28 +1008,56 @@ class CloudHandy:
             if native != self.native_stroke:
                 raise HandyCloudError('Аппаратный ход изменился. Проверьте границы и подключите Handy заново')
             if self.device_version[1] in HANDY_PRO_MODELS:
-                if await self.read_pro_slider(self.client) != self.pro_slider:
-                    raise HandyCloudError('Параметры привода Handy изменились. Подключите его заново')
+                observed = await self._worker_profile()
                 if not self._can_repair(recovery):
                     return False
+                if observed != self.pro_slider:
+                    raise HandyCloudError('Параметры привода Handy изменились. Подключите его заново')
             self.validate_stroke(self.stroke)
             await self._sync_device_clock(self.client)
             if not self._can_repair(recovery):
                 return False
         except HandyCloudUnavailable as exc:
-            log.warning('Handy recovery attempt %d failed: %s', recovery.attempts, exc)
+            if self.recovery is recovery:
+                self.report('recovery', 'retry', recovery.started_at, recovery.attempts)
+                log.warning('Handy recovery attempt %d failed: %s', recovery.attempts, exc)
         except HandyCloudError as exc:
             if self.recovery is recovery:
                 await self._fault(str(exc))
         else:
             recovery.can_start = True
+            self.report('recovery', 'ready', recovery.started_at, recovery.attempts)
             self.frame = None  # Require a fresh frame before restarting from the current position.
         finally:
             recovery.retry_at = self.clock() + RECOVERY_DELAYS[min(recovery.attempts, len(RECOVERY_DELAYS) - 1)]
         return False
 
+    def _log_frame_delay(self, source):
+        now = self.clock()
+        log.warning('Handy invalid frame source=%s age_ms=%.0f lease_left_ms=%.0f buffer_left_ms=%.0f',
+                    source, (now - self.frame['clock']) * 1000, (self.lease_until - now) * 1000,
+                    (self.stream.points[-1][0] - now) * 1000 if self.stream.points else 0)
+
     async def _stop_invalid_stream(self):
         if self._frame_stale(self.stream.generation):
+            self._log_frame_delay('stream_check')
+            context = self.frame.get('context')
+            now = self.clock()
+            end = self.frame['clock'] + CLOCK_RESTART_WINDOW
+            if (context and self.auto_reconnect and self.recovery is None and self.heartbeat_received
+                    and now < min(end, self.lease_until) and self.stream.points
+                    and self.stream.frame.get('context') == context and not self.unconfirmed
+                    and self.stream.requested_stroke == self.stroke
+                    and self.verify_at is None and not self.frame.get('prepare')):
+                self.stop()
+                attempt = self.recovery = Recovery(end, now, guard=ClockGuard(context), started_at=now)
+                self.report('recovery_reason', 'clock_gap', value=round(self.buffer_left() * 1000))
+                self.report('recovery', 'started', now)
+                if not await self._stop_remote() and self.recovery is attempt:
+                    self._record_fault(FRAME_EXPIRED)
+                return
+            await self._fault(FRAME_EXPIRED)
+        elif self.clock_guard and self.stream.generation == self.generation:
             await self._fault(FRAME_EXPIRED)
         else:
             await self._stop_remote()
@@ -901,6 +1096,10 @@ class CloudHandy:
         if not confirmed and not self.verifying and self.verify_at is None:
             self.verify_at = self.clock() + CLOUD_DEVICE_TIMEOUT
         confirmed = confirmed and self.verify_at is None
+        if self.recovering:
+            self.recovery.stop_checked = confirmed
+            self.report('recovery', 'stopped' if confirmed else 'waiting', self.recovery.started_at,
+                        self.recovery.attempts)
         self.unconfirmed = not confirmed
         if not confirmed:
             self.message = 'Остановка Handy не подтверждена. Проверьте устройство'
@@ -927,6 +1126,7 @@ class CloudHandy:
     def _defer_stop_verification(self):
         # An unconfirmed HSP command may arrive after an initial Stop/Flush.
         self.verify_at = self.clock() + CLOUD_DEVICE_TIMEOUT + HORIZON
+        self.report('buffer', 'unconfirmed', value=round(self.buffer_left() * 1000))
 
     async def _motion_request(self, path, body):
         try:
@@ -971,13 +1171,13 @@ class CloudHandy:
         native = await self._read_native_stroke(self.client)
         if not self.valid(generation):
             return
-        if self.recovery is not None and native != self.native_stroke:
+        if (self.lock_hardware or self.recovery is not None) and native != self.native_stroke:
             raise HandyCloudError('Аппаратный ход изменился. Проверьте границы и подключите Handy заново')
         self.native_stroke = native
         if self.envelope and self.native_stroke.length_mm is None:
             raise HandyCloudError('Handy не вернул длину аппаратного хода')
         if self.device_version and self.device_version[1] in HANDY_PRO_MODELS:
-            pro_slider = await self.read_pro_slider(self.client)
+            pro_slider = await self._worker_profile()
             if not self.valid(generation):
                 return
             if pro_slider != self.pro_slider:
@@ -1065,6 +1265,35 @@ class CloudHandy:
     def _planned_stroke(self, frame):
         return self.full_stroke if frame.get('full') else self.stroke
 
+    async def _worker_profile(self, stream=None, buffered_until=None):
+        # Only the serialized motor worker owns this task. The independent
+        # watcher cannot overwrite it, and no motion write is ever cancelled.
+        self.profile_read = asyncio.create_task(self._profile_for_write(stream, buffered_until))
+        try:
+            return await self.profile_read
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+            raise HandyCloudUnavailable('Проверка привода отменена') from None
+        finally:
+            self.profile_read = None
+
+    async def _profile_for_write(self, stream, buffered_until):
+        try:
+            return await self.read_pro_slider(self.client, 'write' if stream is not None else 'setup')
+        except HandyCloudUnavailable as exc:
+            # One transport retry for this read only, inside the original deadline.
+            # Never retry an explicit device error, a write or an ambiguous Play.
+            now = self.clock()
+            transport = isinstance(exc, HandyCloudTransportError) or isinstance(exc.__cause__, (OSError, HTTPException))
+            if (not transport or buffered_until is None
+                    or not self.valid(stream.generation) or self.stream is not stream
+                    or min(buffered_until, self._write_end(self.frame, now)) - now < max(.20, 2 * stream.rtt)):
+                raise
+            log.warning('Handy retrying profile GET buffer_left_ms=%.0f', (buffered_until - now) * 1000)
+            self.report('profile_retry', exc.outcome, value=round((buffered_until - now) * 1000))
+            return await self.read_pro_slider(self.client, 'write')
+
     async def _send(self, initial=None):
         stream = self.stream
         if self.device_version and self.device_version[1] in HANDY_PRO_MODELS:
@@ -1078,14 +1307,16 @@ class CloudHandy:
                         and not self._replace_buffer(stream, self.frame, now, end)):
                     return
                 remaining = max(0., buffered_until - now)
+            profile_started = self.clock()
             try:
                 async with asyncio.timeout(remaining):
-                    pro_slider = await self.read_pro_slider(self.client)
+                    pro_slider = await self._worker_profile(stream, buffered_until)
             except (TimeoutError, HandyCloudError) as exc:
                 if self.stream is not stream or not self.valid(stream.generation):
                     return
                 if isinstance(exc, TimeoutError):
-                    raise HandyCloudUnavailable('Не удалось вовремя сверить параметры привода Handy') from exc
+                    raise HandyCloudUnavailable('Не удалось вовремя сверить параметры привода Handy',
+                                                outcome='timeout') from exc
                 raise
             if (self.stream is not stream or not self.valid(stream.generation)
                     or initial is not None and stream.start_at is not None
@@ -1093,10 +1324,13 @@ class CloudHandy:
                 return
             if pro_slider != self.pro_slider:
                 raise HandyCloudError('Параметры привода Handy изменились. Подключите его заново')
+            stream.profile_checked_at = self.clock()
+            stream.profile_rtt = stream.profile_checked_at - profile_started
             if buffered_until is not None and self.clock() >= buffered_until:
-                raise HandyCloudUnavailable('Handy исчерпал буфер движения')
+                raise HandyCloudUnavailable('Handy исчерпал буфер движения', outcome='buffer_empty')
         frame = self.frame
         if frame.get('prepare'):
+            self._log_frame_delay('prepare')
             raise HandyCloudError(FRAME_EXPIRED)
         requested_stroke = self.stroke
         stroke = self._planned_stroke(frame)
@@ -1159,6 +1393,7 @@ class CloudHandy:
         add = {'points': [{'t': t, 'x': x} for t, x in samples.items()],
                'tail_point_stream_index': stream.tail, 'flush': flush}
         operation = 'play' if flush else 'add'
+        self.report('buffer', 'before_write', value=round(self.buffer_left() * 1000))
         if flush:
             # FW4.4.0 can stop on Add with flush. Replace within Play, using
             # the same stream and time reference to preserve phase.
@@ -1209,6 +1444,9 @@ class CloudHandy:
                 raise HandyCloudError('Handy не успел подтвердить общий старт')
         if self.clock() >= end:
             raise HandyCloudError('Handy Cloud подтвердил движение слишком поздно')
+        if initial is None and self.clock() >= last:
+            self.report('buffer', 'late_ack', value=0)
+            raise HandyCloudError('Handy Cloud подтвердил движение слишком поздно')
         # Translate the acknowledged wire coordinates back to the stationary physical scale.
         visual = [] if flush else stream.visual_points
         visual.extend((stream.epoch + t / 1000, self.native_stroke.from_relative(x / 100))
@@ -1220,6 +1458,14 @@ class CloudHandy:
         stream.requested_stroke = requested_stroke
         stream.splice = splice
         stream.frame = frame
+        # Pull the next refill forward on a slow link while retaining the finite horizon.
+        delay = stream.profile_rtt + stream.rtt
+        interval = max(.20, WRITE_INTERVAL - .5 * max(0., delay - .15))
+        # Start the GET ahead of the next write on a slow link. Never extend
+        # the confirmed horizon or reuse a previous profile for a write.
+        advance = min(.10, stream.profile_rtt / 2)
+        self.next_write = now + max(.20, interval - advance)
+        self.report('buffer', 'confirmed', now, round(self.buffer_left() * 1000))
         if self.valid(stream.generation):
             self.message = 'Handy следует за метрономом'
             if not flush and self.recovery is not None and self.recovery.restored:
@@ -1228,7 +1474,7 @@ class CloudHandy:
     async def step(self):
         self.expire_recovery()
         if self.armed and self.clock() >= self.lease_until:
-            self.arm(False)
+            self._expire_control()
         if self.recovery is not None:
             if not await self._repair(self.recovery):
                 return
@@ -1251,7 +1497,7 @@ class CloudHandy:
             elif (cutoff := self.stream.frame.get('stop_at')) is not None and cutoff - .003 <= self.stream.points[-1][0]:
                 await self._stop_remote()
             else:
-                raise HandyCloudUnavailable('Handy исчерпал буфер движения')
+                raise HandyCloudUnavailable('Handy исчерпал буфер движения', outcome='buffer_empty')
         except HandyCloudError as exc:
             # A reconnect can replace the handle while a preparation read is in flight.
             # Changes to an existing HSP stream remain fenced by the stop verification.
@@ -1265,13 +1511,14 @@ class CloudHandy:
         if self.recovering and self.playing:
             # Play is confirmed. Keep the original retry budget until an Add is also confirmed.
             self.recovery.restored = True
+            self.report('recovery', 'restored', self.recovery.started_at, self.recovery.attempts)
             log.info('Handy recovered on a fresh stream')
         if self.stream and not self.valid(self.stream.generation):
             await self._stop_invalid_stream()
 
     async def watch_stroke(self):
         while not self.closed.is_set():
-            await self.check_active_stroke()
+            await self.check_active_stroke(periodic=True)
             with suppress(TimeoutError):
                 await asyncio.wait_for(self.closed.wait(), .80)
 
@@ -1281,9 +1528,18 @@ class CloudHandy:
             while not self.closed.is_set():
                 if watcher.done():
                     watcher.result()
+                previous = self.stream.points if self.stream else None
                 await self.step()
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(self.closed.wait(), .05)
+                wait = .05
+                if self.stream and self.stream.points and self.stream.points is not previous:
+                    # An ACK may have consumed the whole refill interval. Only
+                    # skip the idle wait after progress, never spin at a cutoff.
+                    wait = min(wait, self.next_write - self.clock())
+                if wait <= 0:
+                    await asyncio.sleep(0)
+                else:
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(self.closed.wait(), wait)
         except Exception:
             log.exception('Handy controller stopped unexpectedly')
             self.closed.set()
