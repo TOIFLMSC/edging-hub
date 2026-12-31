@@ -2,7 +2,7 @@
 // This worker owns the only device sender for the lifetime of one browser reservation.
 let runtime, engine, lastError, timer, initialized=false, running=false, stopped=false;
 let lease=-Infinity, tokenEnd=-Infinity, lastPulse=-Infinity, visible=false, sound=false;
-let wallEnd=-Infinity, lastRender=-Infinity, busy=false;
+let wallEnd=-Infinity, lastRender=-Infinity, busy=false, finishedRendered=false;
 const now=()=>performance.timeOrigin+performance.now();
 const ready=()=>now()<lease && Date.now()<wallEnd && now()<tokenEnd && now()-lastPulse<600 && visible && sound;
 self.reportErrorText=error=>{lastError=error;};
@@ -57,7 +57,7 @@ function fail() {
   if (initialized) engine.halt();
   self.postMessage({fatal:true});
 }
-function tick(){
+function tick(forceRender=false){
   if(busy || !initialized) return;
   busy=true;
   try{
@@ -68,12 +68,13 @@ function tick(){
       self.postMessage({expired:true});
     }
     if(running && !ready()) engine.guard(false);
-    const render=performance.now()-lastRender>=53;
+    const render=forceRender || performance.now()-lastRender>=53;
     const raw=engine.poll(render);
     if(raw){
       const frame=JSON.parse(raw);
       lastRender=performance.now();
       self.postMessage({frame,at:now()});
+      finishedRendered=frame.state?.phase==='finished';
     }
   }catch{fail();}
   finally{busy=false;}
@@ -89,6 +90,7 @@ self.onmessage=async({data})=>{
       tokenEnd=data.tokenEnd;
       engine.start(JSON.stringify(data.spec));
       initialized=true;
+      finishedRendered=false;
       timer=setInterval(tick,25);
     } else if(type==='lease'){
       if(!stopped && now()<lease && Date.now()<wallEnd){
@@ -112,6 +114,8 @@ self.onmessage=async({data})=>{
       }
       value=await call(data);
       if(type==='command' && data.body.action==='play') running=true;
+      // A closed journal acknowledgement can terminate this worker before the next render.
+      if(type==='snapshot' && value?.state?.phase==='finished' && !finishedRendered && !stopped)tick(true);
     }
     if(id)self.postMessage({id,value});
   }catch(error){

@@ -6,6 +6,7 @@ from hashlib import sha256
 from http.client import HTTPSConnection
 from io import BytesIO
 import json
+import logging
 from pathlib import Path
 from random import Random
 import secrets
@@ -89,8 +90,9 @@ class Update(BaseModel):
 class Reservation:
     diagnostic = False
 
-    def __init__(self, live, key, state, plan, until, device):
+    def __init__(self, live, key, state, plan, until, device, sensor_started=False):
         self.live, self.game, self.until, self.device = live, key, until, device
+        self.sensor_started = sensor_started
         self.locked = True
         self.mode = plan['civet_mode']
         live.browser_run = self
@@ -126,10 +128,14 @@ class Reservation:
             db.execute("UPDATE browser_game SET closed=1 WHERE game=?", (self.game,))
             db.execute("UPDATE games SET reason='interrupted',state=json_set(state,'$.reason','interrupted',"
                        "'$.phase','finished') WHERE id=? AND reason IS NULL", (self.game,))
-        if self.live.civet:
-            with closing(self.live.civet.log._connect()) as db, db:
-                db.execute("UPDATE recording SET status='incomplete',reason='interrupted' "
-                           "WHERE game_id=? AND status='open'",(self.game,))
+        if self.live.civet and self.sensor_started:
+            try:
+                with closing(self.live.civet.log._connect()) as db, db:
+                    db.execute("UPDATE recording SET status='incomplete',reason='interrupted' "
+                               "WHERE game_id=? AND status='open'",(self.game,))
+            except sqlite3.Error:
+                # The game is already closed. Civet marks open recordings incomplete at startup.
+                logging.getLogger(__name__).warning("Civet journal unavailable at game expiry")
         self.release()
 
 
@@ -204,13 +210,18 @@ def restore(live):
     with closing(live.store.connect()) as db, db:
         db.execute("""CREATE TABLE IF NOT EXISTS browser_game (
           game TEXT PRIMARY KEY, capability TEXT NOT NULL, until REAL NOT NULL, device TEXT,
-          seq INTEGER NOT NULL DEFAULT 0, closed INTEGER NOT NULL DEFAULT 0)""")
+          seq INTEGER NOT NULL DEFAULT 0, closed INTEGER NOT NULL DEFAULT 0,
+          sensor_started INTEGER NOT NULL DEFAULT 0)""")
+        if not any(row[1] == "sensor_started" for row in db.execute("PRAGMA table_info(browser_game)")):
+            # Older open reservations may already have submitted their final sensor batch.
+            db.execute("ALTER TABLE browser_game ADD COLUMN sensor_started INTEGER NOT NULL DEFAULT 0")
+            db.execute("UPDATE browser_game SET sensor_started=1 WHERE closed=0 AND seq>0")
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS browser_single ON browser_game(closed) WHERE closed=0")
-        result = db.execute("SELECT game,state,plan,until,device FROM browser_game JOIN games ON id=game "
+        result = db.execute("SELECT game,state,plan,until,device,sensor_started FROM browser_game JOIN games ON id=game "
                             "WHERE closed=0").fetchone()
     if result:
-        game, state, plan, until, device = result
-        Reservation(live, game, json.loads(state), json.loads(plan), until, device).expire()
+        game, state, plan, until, device, sensor_started = result
+        Reservation(live, game, json.loads(state), json.loads(plan), until, device, sensor_started).expire()
 
 
 def write_sensor(db, run, update, closing_game):
@@ -251,8 +262,9 @@ def synchronize(live, keys, update):
     now = time.time()
     if len(update.model_dump_json()) > 2_000_000:
         raise HTTPException(413, 'Слишком большой пакет')
+    sensor = live.civet is not None and (bool(update.rows) or bool(run and run.sensor_started))
     with closing(live.store.connect()) as db, db:
-        if live.civet:
+        if sensor:
             db.execute('ATTACH DATABASE ? AS sensor',(str(live.civet.log.path),))
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT capability,seq,closed,until FROM browser_game WHERE game=?", (key,)).fetchone()
@@ -272,7 +284,7 @@ def synchronize(live, keys, update):
             state = dict(state, phase='finished', reason='interrupted')
         done = state['phase']=='finished' and not update.more and (
             not run.device or update.quiet or update.unconfirmed)
-        if live.civet:
+        if sensor:
             write_sensor(db,run,update,done)
         if update.stroke and run.device and live.handy.stroke != update.stroke:
             live.handy.validate_stroke(update.stroke)
@@ -282,8 +294,9 @@ def synchronize(live, keys, update):
                    (json.dumps(state,allow_nan=False),state.get('reason') if done else None,key))
         db.executemany("INSERT INTO game_events(game,data) VALUES(?,?)",
                        ((key,json.dumps(e,allow_nan=False)) for e in update.events))
-        db.execute("UPDATE browser_game SET seq=?,until=?,closed=? WHERE game=?",
-                   (update.seq,now+RESERVE_SECONDS,done,key))
+        db.execute("UPDATE browser_game SET seq=?,until=?,closed=?,sensor_started=? WHERE game=?",
+                   (update.seq,now+RESERVE_SECONDS,done,sensor or run.sensor_started,key))
+    run.sensor_started = sensor or run.sensor_started
     run.until, run.locked = now+RESERVE_SECONDS, update.locked
     if done:
         if live.civet and run.mode == 'service':

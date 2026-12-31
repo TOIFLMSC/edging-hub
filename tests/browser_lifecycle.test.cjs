@@ -1,5 +1,43 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
+const {readFileSync}=require('node:fs');
+const {runInNewContext}=require('node:vm');
+
+test('a finished snapshot delivers the last frame before an immediate close acknowledgement',async ()=>{
+  let phase='play',tick;
+  const messages=[];
+  const self={postMessage:data=>messages.push(data)};
+  const engine={
+    start(){},
+    guard(){},
+    poll:render=>render?JSON.stringify({state:{phase},control:true}):null,
+    message:async raw=>{
+      const {type,body}=JSON.parse(raw);
+      if(type==='command' && body.action==='stop_session')phase='finished';
+      return JSON.stringify(type==='snapshot'?{state:{phase},rows:[],events:[]}:true);
+    }
+  };
+  runInNewContext(readFileSync(require.resolve('../edging_hub/web/session-worker.js'),'utf8'),{
+    self,URL,location:{href:'https://example.invalid/session-worker.js'},
+    performance:{timeOrigin:1000,now:()=>100},
+    setInterval:callback=>{tick=callback;},
+    importScripts(){},fetch:async()=>({ok:true,arrayBuffer:async()=>new ArrayBuffer(0)}),
+    loadPyodide:async()=>({loadPackage(){},unpackArchive(){},pyimport:()=>engine})
+  });
+  const send=(type,data={})=>self.onmessage({data:{type,...data}});
+  await send('boot');
+  await send('reserve',{spec:{},until:2000,wall:Date.now()+10000,tokenEnd:2000});
+  await send('pulse',{at:1100,visible:true,sound:true});
+  await send('command',{body:{action:'play'}});
+  tick();
+  await send('snapshot',{id:1});
+  await send('command',{body:{action:'stop_session'}});
+  await send('snapshot',{id:2});
+  await send('snapshot',{id:3});
+  assert.deepEqual(messages.map(m=>m.frame?.state.phase??m.id),['play',1,'finished',2,3]);
+  assert.equal(messages[2].frame.control,true);
+  assert.equal(messages[3].value.state.phase,'finished');
+});
 
 async function fixture(t,status,options={}) {
   const {browserSession}=await import('../edging_hub/web/browser-session.js');

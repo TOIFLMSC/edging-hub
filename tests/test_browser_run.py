@@ -88,6 +88,40 @@ def test_retries_ordering_exclusive_restart_and_journal(tmp_path):
         assert sum(e['kind']=='started' for e in events)==1
 
 
+def test_manual_session_without_sensor_journal(tmp_path, monkeypatch):
+    app = build(tmp_path)
+    live = app.state.live
+    with TestClient(app, base_url='http://127.0.0.1', headers={'Origin':'http://127.0.0.1'}) as client:
+        spec = start(client, live, live.connect()).json()
+        monkeypatch.setattr(live.civet.log, "path", tmp_path / "missing" / "journal.db")
+        update = Update(access=spec['access'], game=spec['game'], seq=1, rows=[], events=[])
+        assert synchronize(live, None, update)['seq'] == 1
+        restarted = LiveGame(live.store)
+        restarted.civet = live.civet
+        restore(restarted)
+        restarted.browser_run.until = 0
+        restarted.browser_run.expire()
+        assert not restarted.active()
+
+
+def test_restored_session_closes_prior_sensor_batch(tmp_path):
+    app = build(tmp_path)
+    live = app.state.live
+    with TestClient(app, base_url='http://127.0.0.1', headers={'Origin':'http://127.0.0.1'}) as client:
+        spec = start(client, live, live.connect()).json()
+        rows = [dict(kind="pressure", received_ns=1), dict(kind="recording_end", received_ns=2, reason="finished")]
+        update = Update(access=spec['access'], game=spec['game'], seq=1, rows=rows, events=[])
+        assert synchronize(live, None, update)['seq'] == 1
+        restarted = LiveGame(live.store)
+        restarted.civet = live.civet
+        restore(restarted)
+        update.seq, update.rows = 2, []
+        update.state = dict(restarted.state, phase="finished", reason="finished")
+        assert synchronize(restarted, None, update)['closed']
+        with closing(live.civet.log._connect()) as db:
+            assert db.execute("SELECT status FROM recording WHERE game_id=?", (spec['game'],)).fetchone()[0] == "complete"
+
+
 def test_expired_reservation_cannot_be_reclaimed_by_old_tab(tmp_path, monkeypatch):
     app = build(tmp_path)
     live = app.state.live

@@ -580,7 +580,7 @@ async function playerPage(browser, files, settings={}) {
     const win=globalThis;
     const {TelegramPlayer}=await import('/media.js');
     const stage=win.document.querySelector('main');
-    const lease={session:'test',ticket:'test',settings:{photo_seconds:5,gif_mode:'fixed',
+    let lease={session:'test',ticket:'test',local:true,settings:{photo_seconds:5,gif_mode:'fixed',
       gif_seconds:.25,video_mode:'full',...settings}};
     const state=win.state={calls:[],shown:[],events:[],blocked:{}};
     const player=win.player=new TelegramPlayer(stage,stage.querySelector('output'),stage.querySelector('button'),
@@ -588,6 +588,7 @@ async function playerPage(browser, files, settings={}) {
     player.diagnostic=event=>state.events.push(event);
     let running=true;
     win.resume=()=>{running=true; player.update(lease,true);};
+    win.reconnect=changes=>{lease={...lease,...changes};player.update(lease,running);};
     win.pause=()=>{running=false; player.update(lease,false);};
     win.setInterval(()=>player.update(lease,running),100);
     win.fetch=async (path,options)=>{
@@ -622,6 +623,35 @@ async function playerPage(browser, files, settings={}) {
     win.resume();
   },{fixtures,settings});
   return {page,errors};
+}
+
+async function checkTicketChange(browser) {
+  const {page,errors}=await playerPage(browser,[['video','brief.webm'],['photo','short.gif']]);
+  try {
+    await page.waitForFunction(()=>globalThis.player.item?.confirmed);
+    await page.evaluate(()=>{
+      const {player,state}=globalThis;
+      state.first=player.item.node;
+      player.waitForRetry(player.run,{delay:2400});
+      state.until=player.wait.until;
+      globalThis.reconnect({ticket:'replacement'});
+    });
+    assert.ok(await page.evaluate(()=>{
+      const {player,state}=globalThis;
+      return player.hasFrame() && player.item.node===state.first && player.historyCount===1 &&
+        player.wait?.until===state.until && !player.repostable() && !state.first.paused;
+    }),'local ticket rotation must preserve playback and the flood deadline');
+    await page.waitForFunction(()=>globalThis.player.item?.index===1,null,{timeout:7000});
+    assert.deepEqual(await page.evaluate(()=>globalThis.state.shown),[0,1]);
+    assert.ok(await page.evaluate(()=>{
+      const {player}=globalThis;
+      const before=player.item.node;
+      globalThis.reconnect({session:'another-session',ticket:'new'});
+      return !before.isConnected && !player.historyCount && !player.hasFrame();
+    }));
+    assert.deepEqual(errors,[]);
+    console.log('PASS Chrome local ticket rotation preserves the current video, deadline and history.');
+  } finally {await page.close();}
 }
 
 async function checkReplayWait(browser) {
@@ -759,6 +789,7 @@ async function run() {
   for(const folder of folders) mkdirSync(join(profile,folder));
   const browser=await chromium.launch({channel:'chrome',headless:true});
   try {
+    if (process.argv.includes('--ticket-only')) {await checkTicketChange(browser); return;}
     if (process.argv.includes('--replay-wait-only')) {await checkReplayWait(browser); return;}
     if (process.argv.includes('--continuous-only')) {
       await checkContinuousPlayback(browser);
@@ -784,6 +815,7 @@ async function run() {
     const tablet=join(profile,'tablet');
     mkdirSync(tablet);
     await checkTabletPlayback(browser,tablet);
+    await checkTicketChange(browser);
     await checkContinuousPlayback(browser);
     await checkReadyWait(browser);
     await checkVideoHandoff(browser);

@@ -287,7 +287,8 @@ export function openGame(main, preset, remote, back, showResult, notifyRepost, g
   function syncMedia() {
     const permitted=!disposed && !sleeping && ticket && state && frame?.control && state.phase!=='finished';
     const settings=frame?.media_settings;
-    const lease=permitted && settings?.telegram && !localURL ? {ticket,session:state.id,settings} : null;
+    const lease=permitted && settings?.telegram && !localURL ?
+      {ticket,session:state.id,settings,local:local.active && !account?.diagnostic} : null;
     const running=lease && !pauseRequested && !['paused','question'].includes(state.phase) &&
       document.visibilityState==='visible';
     telegram.update(lease,running);

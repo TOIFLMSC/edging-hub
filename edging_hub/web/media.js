@@ -38,7 +38,32 @@ export class TelegramPlayer {
   }
 
   update(lease, running) {
-    if (lease?.ticket!==this.lease?.ticket || lease?.session!==this.lease?.session) {
+    if (lease?.local && this.lease?.local && lease.session===this.lease.session &&
+        lease.ticket!==this.lease.ticket) {
+      // A browser-owned game can survive a WebSocket reconnect. Offers are ticket-scoped,
+      // but the last confirmed image, replay position and cooldown belong to this game.
+      const keep=[this.item,this.previous].find(item=>item?.visible && item.confirmed);
+      const incoming=this.incoming;
+      this.suspend();
+      this.cancelLoading();
+      this.release(incoming);
+      for (const item of [this.item,this.previous]) {
+        this.release(item);
+        if (item!==keep) this.remove(item);
+      }
+      this.item=keep;
+      this.previous=null;
+      if (keep) {
+        if (!keep.done && this.target==null && keep.index!=null && keep.index+1<this.historyCount) {
+          this.target=keep.index+1;
+        }
+        keep.detached=true;
+        keep.done=true;
+        this.currentStatus(keep);
+      } else this.setStatus('');
+      this.lease=lease;
+      this.mediaChanged();
+    } else if (lease?.ticket!==this.lease?.ticket || lease?.session!==this.lease?.session) {
       const incoming=this.incoming;
       this.suspend();
       this.cancelWait();
@@ -212,7 +237,8 @@ export class TelegramPlayer {
 
   repostable() {
     const item=this.presented();
-    return !this.hidden && this.run && this.active(this.run) && item?.confirmed && !item.node.hidden && item.node.isConnected
+    return !this.hidden && this.run && this.active(this.run) && item?.confirmed && !item.detached &&
+      !item.node.hidden && item.node.isConnected
       ? item : null;
   }
 
