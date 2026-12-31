@@ -197,9 +197,11 @@ def test_permit_cannot_follow_a_replaced_sensor(stand, monkeypatch):
     assert not live.active()
 
 
-@pytest.mark.parametrize("change", ["limit", "native", "missing"])
+@pytest.mark.parametrize("change", ["limit", "native", "missing", "partial"])
 def test_diagnostic_refuses_changed_hardware_before_motion(stand, change):
     cloud = stand.live.handy_cloud
+    if change == "partial":
+        cloud.pro_slider = None
     spec = start(stand, grant(stand, handy=True), handy=True, handy_connection=cloud.connection_id,
                  handy_stroke=cloud.stroke.model_dump())
     remote = Pro()
@@ -207,6 +209,8 @@ def test_diagnostic_refuses_changed_hardware_before_motion(stand, change):
 
     async def changed(method, path, body=None):
         reply = await original(method, path, body)
+        if path == '/settings/slider' and change == 'partial':
+            return dict(x_max_speed=800)
         if path == '/settings/slider' and change == 'limit':
             return reply | dict(x_max_speed=800)
         return reply

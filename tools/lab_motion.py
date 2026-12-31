@@ -152,11 +152,7 @@ def compare_step(samples, report, step=None):
     if 'reports' not in report:
         if step is not None:
             raise ValueError("Step requires a series")
-        result = compare(samples, report['beats_ms'])
-        check = compare_step(samples, {'reports':[dict(report, scenario=report.get('scenario'))]}, 1)
-        result['usable'] = result['usable'] and check['usable']
-        result['segments'] = check.get('segments', [])
-        return result
+        step, report = 1, {'reports':[dict(report, scenario=report.get('scenario'))]}
     if step is None or not 1 <= step <= len(report['reports']):
         raise ValueError("Select a recorded step (1-based)")
     entry = report['reports'][step-1]
@@ -195,7 +191,8 @@ def compare_step(samples, report, step=None):
                 row['usable'] = False
         row['expected_bpm'] = round(60000/period,2)
         result['segments'].append(row)
-    result['usable'] = len(sections)==1 and any(row['usable'] for row in result['segments'])
+    if len(sections) == 1 and result['segments']:
+        result.update(result['segments'][0])
     return result
 
 

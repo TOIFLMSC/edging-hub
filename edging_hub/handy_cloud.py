@@ -491,6 +491,9 @@ class CloudHandy:
         return max(0., self.stream.points[-1][0] - self.clock())
 
     def hardware_profile(self):
+        if self.device_version and self.device_version[1] in HANDY_PRO_MODELS:
+            if self.pro_slider is None or type(self.pro_slider[0]) is not bool:
+                return None
         native = self.native_stroke
         if native is None:
             return None

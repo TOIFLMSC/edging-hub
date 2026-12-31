@@ -63,7 +63,12 @@ def test_optical_series_limits_each_measurement_to_one_stable_segment():
     assert result['usable'] and result['segments'][0]['median_offset_ms'] == 40
     assert not compare_step(samples[:300]+samples[315:], report, 2)['usable']
     assert not compare_step(samples[:300]+samples[315:], entry)['usable']
+    for outside in ([t, None] for t in range(-10000, 0, 20)), (
+            [t, 50 - 30 * cos(tau * t/1000)] for t in range(-10000, 0, 20)):
+        single = compare_step([*outside, *samples[250:]], entry)
+        assert single['usable'] and single['bpm'] == 120 and single['unmatched_reversals'] == 0
     entry['beats_ms'] = beats + [5300,5600,5900]
+    assert 'bpm' not in compare_step(samples, entry)
     assert not compare_step(samples, report, 2)['usable']
     with pytest.raises(ValueError):
         compare_step(samples,report,0)
