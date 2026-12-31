@@ -166,6 +166,26 @@ def test_background_batches_missing_ids_and_does_not_block_foreground(tmp_path):
     asyncio.run(run())
 
 
+def test_flood_wait_does_not_round_up_an_integral_deadline(tmp_path, monkeypatch):
+    tg, sdk = connected(tmp_path)
+    clock = [38.009]  # Adding 90 and subtracting this clock gives 90.00000000000001.
+    monkeypatch.setattr("edging_hub.telegram.monotonic", lambda: clock[0])
+    sdk.failure = errors.FloodWaitError(None, capture=90)
+
+    async def run():
+        for elapsed, expected in [(0, 90), (0, 90), (0.999, 90), (1, 89), (89.999, 1)]:
+            clock[0] = 38.009 + elapsed
+            with pytest.raises(TelegramError) as exc:
+                await tg.boundary(sdk.peer, expected_account="14")
+            assert exc.value.retry_after == expected
+        assert sdk.calls == ["dialog"]
+        clock[0] = 38.009 + 90
+        sdk.failure = None
+        assert await tg.boundary(sdk.peer, expected_account="14") == 0
+
+    asyncio.run(run())
+
+
 def test_flood_wait_is_preserved_and_distinct_from_cooldown(tmp_path, monkeypatch):
     tg, sdk = connected(tmp_path)
     clock = [100.]

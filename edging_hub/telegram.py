@@ -3,7 +3,7 @@ from base64 import urlsafe_b64encode
 import json
 import re
 from hashlib import blake2b
-from math import ceil, isfinite
+from math import isfinite
 import sqlite3
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
@@ -291,6 +291,12 @@ class _Cooldown(TelegramError):
     """A local rejection while an earlier Telegram FloodWait is still active."""
 
 
+def _wait_seconds(deadline, now):
+    # Compare in the deadline's clock domain. ceil((now + 90) - now) can be 91.
+    whole = max(0, int(deadline - now))
+    return whole + int(now + whole < deadline)
+
+
 class Telegram:
     CATALOG_TTL = 300
 
@@ -319,7 +325,7 @@ class Telegram:
         self._catalog_task = None
 
     def _check_cooldown(self):
-        remaining = ceil(self._retry_at - monotonic())
+        remaining = _wait_seconds(self._retry_at, monotonic())
         if remaining > 0:
             raise _Cooldown(f"Telegram просит подождать {remaining} с.", 429, remaining)
 
@@ -332,7 +338,7 @@ class Telegram:
             seconds = max(1, getattr(exc, "seconds", 60))
             now = monotonic()
             self._retry_at = max(self._retry_at, now + seconds)
-            raise self._flood(ceil(self._retry_at - now)) from None
+            raise self._flood(_wait_seconds(self._retry_at, now)) from None
         except (errors.PhoneCodeInvalidError, errors.PasswordHashInvalidError) as exc:
             label = "код" if isinstance(exc, errors.PhoneCodeInvalidError) else "пароль"
             raise TelegramError(f"Неверный {label}. Попробуйте ещё раз.", 400) from None
@@ -383,7 +389,7 @@ class Telegram:
             result["saved_app"] = True
         if self._state == "code":
             result.update(delivery=self._delivery, next_delivery=self._next_delivery,
-                          retry_after=max(0, ceil(max(self._resend_at, self._retry_at) - monotonic())))
+                          retry_after=_wait_seconds(max(self._resend_at, self._retry_at), monotonic()))
             if self._phone and len(self._phone) > 4:
                 result.update(phone_last4=self._phone[-4:], phone_digits=len(self._phone))
         return result
@@ -781,7 +787,7 @@ class Telegram:
         data = directory.catalog()
         if data is None:
             raise TelegramError('Не удалось обновить папки Telegram.', 503,
-                                max(0, ceil(self._retry_at - monotonic())))
+                                _wait_seconds(self._retry_at, monotonic()))
         if self._client is not client or self._account != account:
             raise TelegramError('Аккаунт Telegram изменился.', 409)
         self._publish_catalog(account, client, directory, data)
