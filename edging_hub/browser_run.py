@@ -428,6 +428,9 @@ def browser_router(live, keys, connecting, root, managed, origin):
                 if (not run or not run.diagnostic or not run.permit.matches(request.headers[lab.HEADER])
                         or not lab.can_diagnose(request, keys, origin, root)):
                     raise HTTPException(403, "Нет доступа к диагностике")
+                if run.peer and lab.diagnostic_channel(origin, root) != run.peer:
+                    # Revocation must also end the current prefetch and prevent lease renewal.
+                    live.access_revoked = True
                 return run.sync(keys, update)
             return synchronize(live,keys,update)
         except (ValueError,HandyCloudError) as exc:

@@ -81,6 +81,7 @@ class LabMedia:
         self.live, self.telegram, self.keys = live, telegram, keys
         self.origin, self.root = origin, root
         self.player = None
+        self.recheck_at = 0.
         live.diagnostic_account = lambda: telegram.linked_account()
         live.diagnostic_restore = self.restore
         live.diagnostic_media_available = self.available
@@ -111,6 +112,13 @@ class LabMedia:
 
     async def cleanup(self, *, force=False):
         player = self.player
+        if player and not force and player.active():
+            now = asyncio.get_running_loop().time()
+            if now >= self.recheck_at:
+                self.recheck_at = now + 1
+                if diagnostic_channel(self.origin, self.root) != player.run.peer:
+                    self.live.access_revoked = True
+                    player.run.expire()
         if player and (force or not player.active() or player.account != self.telegram.linked_account()):
             self.player = None
             await player.close()

@@ -246,6 +246,24 @@ def test_media_is_bound_to_dedicated_peer_and_account(stand, monkeypatch, scenar
     assert not stand.live.active()
 
 
+@pytest.mark.parametrize("handy", [False, True])
+def test_channel_revocation_stops_renewal_and_the_player(stand, monkeypatch, handy):
+    live = stand.live
+    live.diagnostic_account = lambda: "fixture"
+    live.diagnostic_media_available = lambda peer: True
+    monkeypatch.setattr(lab, "diagnostic_channel", lambda *_: "-100123")
+    headers = grant(stand, scenario="media", handy=handy)
+    motor = dict(handy=True, handy_connection=live.handy_cloud.connection_id,
+                 handy_stroke=live.handy.stroke.model_dump()) if handy else {}
+    spec = start(stand, headers, **motor)
+    monkeypatch.setattr(lab, "diagnostic_channel", lambda *_: "-100456")
+    assert stand.client.post(SYNC, headers=headers, json=batch(stand, spec)).status_code == 409
+    assert live.owner is None and live.active() == handy
+    if handy:
+        assert live.browser_run.retired
+        assert stand.accounts.device(stand.admin.id, spec["device"]["id"]).stop_pending
+
+
 def test_lost_handy_owner_keeps_pending_stop(stand, monkeypatch):
     clock = SimpleNamespace(now=100.)
     monkeypatch.setattr(browser_run, "time", SimpleNamespace(time=lambda: 1, monotonic=lambda: clock.now))
