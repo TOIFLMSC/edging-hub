@@ -475,6 +475,7 @@ class CloudHandy:
         self.verify_at = None
         self.append_readback = None
         self.profile_read = None
+        self.lock_hardware = False
         self.check_clock_context = None
         self.diagnostic = None
         self.closed = asyncio.Event()
@@ -488,6 +489,13 @@ class CloudHandy:
         if not getattr(self.stream, 'points', None):
             return 0.
         return max(0., self.stream.points[-1][0] - self.clock())
+
+    def hardware_profile(self):
+        native = self.native_stroke
+        if native is None:
+            return None
+        return dict(bounds=[native.lower, native.upper, native.length_mm, native.origin_mm],
+                    drive=list(self.pro_slider) if self.pro_slider is not None else None)
 
     @property
     def available(self):
@@ -1160,7 +1168,7 @@ class CloudHandy:
         native = await self._read_native_stroke(self.client)
         if not self.valid(generation):
             return
-        if self.recovery is not None and native != self.native_stroke:
+        if (self.lock_hardware or self.recovery is not None) and native != self.native_stroke:
             raise HandyCloudError('Аппаратный ход изменился. Проверьте границы и подключите Handy заново')
         self.native_stroke = native
         if self.envelope and self.native_stroke.length_mm is None:

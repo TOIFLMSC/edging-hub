@@ -197,6 +197,12 @@ class Engine:
         if cloud.device_version[1] != d['model']:
             cloud.disconnect()
             raise HandyCloudError('Модель Handy изменилась')
+        if self.spec.get('diagnostic'):
+            expected = d.get('hardware')
+            if not expected or expected != cloud.hardware_profile():
+                cloud.disconnect()
+                raise HandyCloudError('Изменился аппаратный профиль Handy. Подключите устройство заново')
+            cloud.lock_hardware = True
         cloud.device_id = d['id']
         cloud.user_max_bpm = d['limit']
 

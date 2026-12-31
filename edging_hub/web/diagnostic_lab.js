@@ -264,7 +264,10 @@ export function openLab(main,status,api,account,back,retry){
     }),async (scenario,signal)=>{
       const current=await api('diagnostic','GET',undefined,undefined,AbortSignal.any([signal,AbortSignal.timeout(5000)]));
       return current.available && current.scenarios.includes(scenario) && (!scenarios[scenario].media || current.media);
-    },signal,(report,reason)=>{report.transition=reason;});
+    },signal,(report,reason)=>{
+      report.transition=reason;
+      if(reason==='closure' && report.outcome==='complete')report.outcome='incomplete';
+    });
     controller.abort();
     active=null;
     if(disposed)return;

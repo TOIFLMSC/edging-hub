@@ -62,6 +62,7 @@ def test_optical_series_limits_each_measurement_to_one_stable_segment():
     result = compare_step(samples, report, 2)
     assert result['usable'] and result['segments'][0]['median_offset_ms'] == 40
     assert not compare_step(samples[:300]+samples[315:], report, 2)['usable']
+    assert not compare_step(samples[:300]+samples[315:], entry)['usable']
     entry['beats_ms'] = beats + [5300,5600,5900]
     assert not compare_step(samples, report, 2)['usable']
     with pytest.raises(ValueError):
@@ -71,6 +72,9 @@ def test_optical_series_limits_each_measurement_to_one_stable_segment():
 def test_track_bright_sleeve_at_different_exposures_and_reject_ambiguous_positions():
     np = pytest.importorskip('numpy')
     pytest.importorskip('cv2')
+    narrow = np.full((100,400,3),25,dtype='uint8')
+    narrow[35:65,192:208] = 245
+    assert position(narrow,(50,50,350,50),16,carriage=True) == pytest.approx(50,abs=.5)
     axis = (20,60,220,60)
     image = np.full((120,240,3),30,dtype='uint8')
     for level in (110,245):

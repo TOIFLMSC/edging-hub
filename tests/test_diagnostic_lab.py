@@ -1,4 +1,5 @@
 """Exercise the real browser routes with a local account and simulated devices."""
+import asyncio
 import json
 from contextlib import closing
 from types import SimpleNamespace
@@ -15,7 +16,8 @@ from edging_hub.civet.browser import BrowserConnection, BrowserHello
 from edging_hub.live import GAME_UI_PROTOCOL
 from edging_hub.presets import Preset
 from edging_hub.store import Store
-from tests.worker_fixture import build
+from tests.worker_fixture import Pro, build
+from edging_hub.handy_cloud import HandyCloudError
 
 START = "/api/browser/start"
 SYNC = "/api/browser/sync"
@@ -193,6 +195,32 @@ def test_permit_cannot_follow_a_replaced_sensor(stand, monkeypatch):
     command = stand.command | dict(civet_browser_link=connect().binding(0))
     assert stand.client.post(START, headers=headers, json=command).status_code == 409
     assert not live.active()
+
+
+@pytest.mark.parametrize("change", ["limit", "native", "missing"])
+def test_diagnostic_refuses_changed_hardware_before_motion(stand, change):
+    cloud = stand.live.handy_cloud
+    spec = start(stand, grant(stand, handy=True), handy=True, handy_connection=cloud.connection_id,
+                 handy_stroke=cloud.stroke.model_dump())
+    remote = Pro()
+    original = remote.request
+
+    async def changed(method, path, body=None):
+        reply = await original(method, path, body)
+        if path == '/settings/slider' and change == 'limit':
+            return reply | dict(x_max_speed=800)
+        return reply
+
+    if change == "native":
+        remote.stroke_window.update(max=.95)
+    if change == "missing":
+        spec['device'].pop('hardware', None)
+    remote.request = changed
+    engine = Engine(spec, factory=lambda _: remote)
+    with pytest.raises(HandyCloudError, match='профиль'):
+        asyncio.run(engine.prepare())
+    assert engine.motor is None and not engine.cloud.available
+    assert not any(path in ('/hsp/add', '/hsp/play') for _,path,_ in remote.calls)
 
 
 def test_handy_stop_guard_and_stroke(stand):

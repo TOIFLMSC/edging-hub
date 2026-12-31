@@ -13,14 +13,21 @@ async function readyForNext(closed,next,check,signal,timeout,failed){
   const cancelled=new Promise(resolve=>waiting.addEventListener('abort',()=>resolve(false),{once:true}));
   let phase='closure',ok=false;
   try{
-    if(await Promise.race([closed,cancelled])===false || waiting.aborted)return false;
+    // Even a disconnect that aborts the series must not mask a failed BLE
+    // unsubscribe. Wait for teardown itself, bounded by the same watchdog.
+    const expired=new Promise(resolve=>watchdog.signal.addEventListener('abort',()=>resolve(false),{once:true}));
+    if(await Promise.race([closed,expired])===false)return false;
+    if(!next || waiting.aborted){
+      ok=true;
+      return false;
+    }
     phase='availability';
     ok=await Promise.race([check(next,waiting),cancelled]);
     return ok;
   }catch{
     return false;
   }finally{
-    if(!ok && !signal.aborted)failed(phase);
+    if(!ok && (phase==='closure' || !signal.aborted))failed(phase);
     clearTimeout(timer);
     watchdog.abort();
   }
@@ -33,9 +40,8 @@ export async function runSeries(plan,run,check,signal,onFailure=()=>{}){
     if(signal.aborted)break;
     const {report,closed}=await run(scenario,index);
     reports.push(report);
-    if(report.outcome!=='complete' || !report.stop_confirmed || signal.aborted)break;
-    if(index+1===plan.items.length)break;
-    if(!await readyForNext(closed,plan.items[index+1],check,signal,10000,reason=>onFailure(report,reason)))break;
+    const next=report.outcome==='complete' && report.stop_confirmed && plan.items[index+1];
+    if(!await readyForNext(closed,next,check,signal,10000,reason=>onFailure(report,reason)))break;
   }
   return reports;
 }

@@ -29,7 +29,9 @@ def position(image, axis, diameter, *, carriage=False):
         # strip. Reject glare, occlusion and multiple plausible targets.
         band = gray[pad-diameter//4:pad+diameter//4]
         line = np.median(band, axis=0)
-        background, white = np.percentile(line, [25, 95])
+        background = np.percentile(line, 25)
+        bright_count = max(2,diameter//2)
+        white = np.partition(line, -bright_count)[-bright_count]
         if white - background < 40:
             return None
         bright = line > (background + white) / 2
@@ -150,7 +152,11 @@ def compare_step(samples, report, step=None):
     if 'reports' not in report:
         if step is not None:
             raise ValueError("Step requires a series")
-        return compare(samples, report['beats_ms'])
+        result = compare(samples, report['beats_ms'])
+        check = compare_step(samples, {'reports':[dict(report, scenario=report.get('scenario'))]}, 1)
+        result['usable'] = result['usable'] and check['usable']
+        result['segments'] = check.get('segments', [])
+        return result
     if step is None or not 1 <= step <= len(report['reports']):
         raise ValueError("Select a recorded step (1-based)")
     entry = report['reports'][step-1]

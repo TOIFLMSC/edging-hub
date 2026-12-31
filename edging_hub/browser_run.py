@@ -368,6 +368,8 @@ def browser_router(live, keys, connecting, root, managed, origin):
             live.validate_handy_selection(cmd)
             access = dict(id=device.id,model=device.model,limit=device.max_bpm,key=connection,
                           token=token,stroke=cloud.stroke.model_dump())
+            if permit:
+                access['hardware'] = cloud.hardware_profile()
         with game_start(root,managed):
             if live.active() or live.browser_run or getattr(live, "diagnostic_locked", lambda: False)():
                 raise HTTPException(409,'Уже идёт сессия')

@@ -28,7 +28,20 @@ test('a repeated scenario follows the previous closure and fresh stand check',as
     return true;
   },new AbortController().signal);
   assert.deepEqual(reports.map(report=>report.scenario),plan.items);
-  assert.deepEqual(events,['start 0','close 0','check pause','start 1','close 1','check smoke','start 2']);
+  assert.deepEqual(events,['start 0','close 0','check pause','start 1','close 1','check smoke','start 2','close 2']);
+});
+
+test('a last-step BLE teardown failure is visible even if it aborts the series',async()=>{
+  const controller=new AbortController();
+  const failures=[];
+  const closed=Promise.withResolvers();
+  const done=runSeries({items:['tempo']},()=>({report:complete,closed:closed.promise}),
+    ()=>assert.fail('unexpected grant'),controller.signal,(_,reason)=>failures.push(reason));
+  await new Promise(resolve=>setImmediate(resolve));
+  controller.abort();
+  closed.resolve(false);
+  await done;
+  assert.deepEqual(failures,['closure']);
 });
 
 test('a failed run, missing stop confirmation or rejected closure never advances',async()=>{
