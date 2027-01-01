@@ -398,6 +398,7 @@ async function checkCloudHandy(page, url) {
       constructor(options) {
         if (globalThis.handySoundBlocked) throw Error('Audio output unavailable');
         super(options);
+        globalThis.handyAudioContext=this;
       }
     };
     const start=globalThis.AudioBufferSourceNode.prototype.start;
@@ -592,6 +593,11 @@ async function checkCloudHandy(page, url) {
     document.dispatchEvent(new Event('visibilitychange'));
   });
   spaceOutFrames = false;
+
+  const beforeAudioLoss = playCount(await remote(state => state.playing));
+  await page.evaluate(()=>globalThis.handyAudioContext.suspend());
+  await resume.waitFor({timeout:5000});
+  assert.equal(playCount(await remote(stopped)),beforeAudioLoss);
 
   await button(page, 'К карточке запуска').click();
   await remote(stopped);

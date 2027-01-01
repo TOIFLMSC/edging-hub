@@ -37,6 +37,26 @@ test('browser metronome schedules only audible beats and cancels pending sound o
   assert.equal(context.state,'closed');
 });
 
+test('browser metronome recovers interrupted audio without replaying the old schedule',async()=>{
+  const {BrowserMetronome}=await import('../edging_hub/web/browser-metronome.js');
+  const context=new Context();
+  let resumed=0;
+  context.resume=async()=>{resumed++;context.state='running';};
+  const player=new BrowserMetronome(()=>context);
+  await player.recover(1000);
+  assert.equal(player.context,undefined);
+  await player.arm();
+  player.update([[1,5.04,true]],5,1000);
+  context.state='interrupted';
+  await player.recover(2000);
+  assert.equal(resumed,1);
+  assert.equal(context.scheduled[0].stopped,true);
+  player.update([[1,9,true],[2,10.03,true]],10,2000);
+  assert.equal(context.scheduled.length,2);
+  assert.ok(Math.abs(context.scheduled[1].at-10.03)<1e-8);
+  player.close();
+});
+
 test('the first click subtracts the age of a delayed WebSocket frame',async()=>{
   const {BrowserMetronome, ServerClock}=await import('../edging_hub/web/browser-metronome.js');
   const clock=new ServerClock();
